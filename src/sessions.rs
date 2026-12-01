@@ -167,9 +167,18 @@ fn lock_is_held(lock: &Path) -> bool {
     }
 }
 
-/// Appends every resumable, cross-checked session in one project directory
-/// to `out`. A missing/unreadable directory contributes nothing.
-fn collect_dir(dir: &Path, repo_path: &Path, out: &mut Vec<SessionEntry>) {
+/// A session file found in a project directory, not yet opened: everything
+/// that comes from its name and metadata alone.
+struct Candidate {
+    dir: PathBuf,
+    name: String,
+    filename_id: String,
+    updated_at_ms: i64,
+}
+
+/// Appends every `<timestamp>_<id>.jsonl` file in one project directory to
+/// `out`. A missing/unreadable directory contributes nothing.
+fn candidates(dir: &Path, out: &mut Vec<Candidate>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -188,9 +197,6 @@ fn collect_dir(dir: &Path, repo_path: &Path, out: &mut Vec<SessionEntry>) {
         let Some((_, filename_id)) = stem.split_once('_') else {
             continue;
         };
-        if lock_is_held(&dir.join(format!(".{name}.lock.os"))) {
-            continue; // A live process still owns this session.
-        }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -201,18 +207,95 @@ fn collect_dir(dir: &Path, repo_path: &Path, out: &mut Vec<SessionEntry>) {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
             .unwrap_or(0);
-        let Some((title, record_id, record_cwd)) = read_head(&path) else {
-            continue;
-        };
-        if record_id != filename_id || !cwd_matches(repo_path, &record_cwd) {
-            continue;
-        }
-        out.push(SessionEntry {
-            session_id: record_id,
-            title: title.unwrap_or_else(|| filename_id.to_string()),
+        out.push(Candidate {
+            dir: dir.to_path_buf(),
+            name: name.to_string(),
+            filename_id: filename_id.to_string(),
             updated_at_ms,
         });
     }
+}
+
+/// Open a candidate: `None` while a live process holds it, or when its own
+/// session record is missing or disagrees with its filename. Otherwise the
+/// entry plus the `cwd` it recorded.
+fn read_candidate(c: &Candidate) -> Option<(SessionEntry, String)> {
+    if lock_is_held(&c.dir.join(format!(".{}.lock.os", c.name))) {
+        return None; // A live process still owns this session.
+    }
+    let (title, record_id, record_cwd) = read_head(&c.dir.join(&c.name))?;
+    if record_id != c.filename_id {
+        return None;
+    }
+    let entry = SessionEntry {
+        title: title.unwrap_or_else(|| record_id.clone()),
+        session_id: record_id,
+        updated_at_ms: c.updated_at_ms,
+    };
+    Some((entry, record_cwd))
+}
+
+/// Appends every resumable, cross-checked session in one project directory
+/// to `out`. A missing/unreadable directory contributes nothing.
+fn collect_dir(dir: &Path, repo_path: &Path, out: &mut Vec<SessionEntry>) {
+    let mut found = Vec::new();
+    candidates(dir, &mut found);
+    out.extend(found.iter().filter_map(|c| {
+        let (entry, cwd) = read_candidate(c)?;
+        cwd_matches(repo_path, &cwd).then_some(entry)
+    }));
+}
+
+/// A resumable session from any checkout, with the directory it ran in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PastSession {
+    #[serde(flatten)]
+    pub entry: SessionEntry,
+    pub cwd: String,
+}
+
+/// Every project directory under `sessions_root`.
+fn all_candidates(sessions_root: &Path) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(sessions_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                candidates(&path, &mut found);
+            }
+        }
+    }
+    found
+}
+
+/// The `limit` most recently updated resumable sessions across every
+/// project directory, newest first. Unlike [`list`] nothing is matched
+/// against a checkout: each session is taken at its own recorded `cwd`,
+/// but only while that directory still exists, since `omp --cwd` into a
+/// missing one cannot start. Files are ordered by mtime before any is
+/// opened, so a long history costs `limit` reads, not one per file.
+pub fn list_all(sessions_root: &Path, limit: usize) -> Vec<PastSession> {
+    let mut found = all_candidates(sessions_root);
+    found.sort_by_key(|c| std::cmp::Reverse(c.updated_at_ms));
+    found.iter().filter_map(past_session).take(limit).collect()
+}
+
+/// The resumable session with this id, wherever it ran. Same eligibility as
+/// [`list_all`]; re-checked on every call so a session that went live or
+/// vanished since it was listed is not found.
+pub fn find_past(sessions_root: &Path, session_id: &str) -> Option<PastSession> {
+    all_candidates(sessions_root)
+        .iter()
+        .filter(|c| c.filename_id == session_id)
+        .find_map(past_session)
+}
+
+fn past_session(c: &Candidate) -> Option<PastSession> {
+    let (entry, cwd) = read_candidate(c)?;
+    Path::new(&cwd)
+        .is_dir()
+        .then_some(PastSession { entry, cwd })
 }
 
 #[cfg(test)]
@@ -463,5 +546,136 @@ mod tests {
         let entries = list(&root, Some(&home), &repo);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].session_id, "abc");
+    }
+
+    #[test]
+    fn list_all_spans_directories_newest_first_and_skips_live_and_vanished_cwds() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        let b = t.path().join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let gone = t.path().join("gone");
+        let root = t.path().join("sessions");
+        let (dir_a, dir_b) = (root.join("dir-a"), root.join("dir-b"));
+        write_session(
+            &dir_a,
+            "2026-01-01T00-00-00-000Z_old.jsonl",
+            Some("Old"),
+            "old",
+            &a,
+            300,
+        );
+        write_session(
+            &dir_b,
+            "2026-01-02T00-00-00-000Z_new.jsonl",
+            Some("New"),
+            "new",
+            &b,
+            10,
+        );
+        write_session(
+            &dir_b,
+            "2026-01-03T00-00-00-000Z_live.jsonl",
+            Some("Live"),
+            "live",
+            &b,
+            1,
+        );
+        let _held = hold_lock(&dir_b.join(".2026-01-03T00-00-00-000Z_live.jsonl.lock.os"));
+        write_session(
+            &dir_a,
+            "2026-01-04T00-00-00-000Z_gone.jsonl",
+            Some("Gone"),
+            "gone",
+            &gone,
+            2,
+        );
+
+        let all = list_all(&root, 10);
+        assert_eq!(
+            all.iter()
+                .map(|s| s.entry.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["new", "old"]
+        );
+        assert_eq!(all[0].cwd, b.display().to_string());
+        assert_eq!(all[1].cwd, a.display().to_string());
+    }
+
+    #[test]
+    fn list_all_limit_counts_only_eligible_sessions() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let gone = t.path().join("gone");
+        let dir = t.path().join("sessions").join("d");
+        // The two newest are unusable; the limit must reach past them.
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_x1.jsonl",
+            None,
+            "x1",
+            &gone,
+            1,
+        );
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_x2.jsonl",
+            None,
+            "x2",
+            &gone,
+            2,
+        );
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_ok1.jsonl",
+            None,
+            "ok1",
+            &a,
+            3,
+        );
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_ok2.jsonl",
+            None,
+            "ok2",
+            &a,
+            4,
+        );
+        let all = list_all(&t.path().join("sessions"), 1);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].entry.session_id, "ok1");
+    }
+
+    #[test]
+    fn find_past_returns_the_eligible_session_with_its_cwd_or_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let root = t.path().join("sessions");
+        let dir = root.join("d");
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_abc.jsonl",
+            Some("T"),
+            "abc",
+            &a,
+            1,
+        );
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_busy.jsonl",
+            Some("B"),
+            "busy",
+            &a,
+            1,
+        );
+        let _held = hold_lock(&dir.join(".2026-01-01T00-00-00-000Z_busy.jsonl.lock.os"));
+        let found = find_past(&root, "abc").unwrap();
+        assert_eq!(found.cwd, a.display().to_string());
+        assert_eq!(found.entry.title, "T");
+        assert!(find_past(&root, "busy").is_none());
+        assert!(find_past(&root, "../abc").is_none());
     }
 }

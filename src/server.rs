@@ -86,6 +86,8 @@ pub fn router_with_updater(
             "/api/repos/{path}/sessions/resume",
             post(api_repo_sessions_resume),
         )
+        .route("/api/past-sessions", get(api_past_sessions))
+        .route("/api/past-sessions/resume", post(api_past_sessions_resume))
         .route("/api/update", get(api_update))
         .route("/api/update/check", post(api_update_check))
         .route("/api/self-update", post(api_self_update))
@@ -281,13 +283,8 @@ async fn api_repo_sessions(State(l): State<Arc<Launcher>>, Path(path): Path<Stri
     let entries: Vec<_> = entries
         .iter()
         .map(|entry| {
-            let title = view::browser_title(&entry.title);
             let mut value = serde_json::to_value(entry).expect("SessionEntry serializes to JSON");
-            value["displayTitle"] = json!(if title.is_empty() {
-                &entry.session_id
-            } else {
-                title
-            });
+            value["displayTitle"] = json!(display_title(entry));
             value
         })
         .collect();
@@ -321,6 +318,69 @@ async fn api_repo_sessions_resume(
     }
     match omp
         .resume(std::path::Path::new(&repo.path), &req.session_id)
+        .await
+    {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "resumed": true }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// How many past sessions the cross-repo list offers: enough to reach back
+/// weeks, small enough that the page and the file reads stay cheap.
+const PAST_SESSIONS_LIMIT: usize = 500;
+
+/// `display_title` of a past session: the title without terminal icon
+/// glyphs, or the id when nothing is left.
+fn display_title(entry: &sessions::SessionEntry) -> &str {
+    let title = view::browser_title(&entry.title);
+    if title.is_empty() {
+        &entry.session_id
+    } else {
+        title
+    }
+}
+
+async fn api_past_sessions(State(l): State<Arc<Launcher>>) -> Response {
+    let Some(root) = l.sessions_root.clone() else {
+        return Json(json!({ "sessions": [] })).into_response();
+    };
+    let found = tokio::task::spawn_blocking(move || sessions::list_all(&root, PAST_SESSIONS_LIMIT))
+        .await
+        .unwrap_or_default();
+    let entries: Vec<_> = found
+        .iter()
+        .map(|s| {
+            let mut value = serde_json::to_value(s).expect("PastSession serializes to JSON");
+            value["displayTitle"] = json!(display_title(&s.entry));
+            value
+        })
+        .collect();
+    Json(json!({ "sessions": entries })).into_response()
+}
+
+async fn api_past_sessions_resume(
+    State(omp): State<Shared>,
+    State(l): State<Arc<Launcher>>,
+    Json(req): Json<ResumeSessionRequest>,
+) -> Response {
+    let Some(root) = l.sessions_root.clone() else {
+        return plain(StatusCode::NOT_FOUND, "no resumable session with that id");
+    };
+    // The cwd comes from the session's own on-disk record, found by a fresh
+    // scan, never from the request: only an id is accepted.
+    let id = req.session_id;
+    let found = tokio::task::spawn_blocking(move || sessions::find_past(&root, &id))
+        .await
+        .unwrap_or_default();
+    let Some(found) = found else {
+        return plain(StatusCode::NOT_FOUND, "no resumable session with that id");
+    };
+    match omp
+        .resume(std::path::Path::new(&found.cwd), &found.entry.session_id)
         .await
     {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "resumed": true }))).into_response(),
@@ -1465,6 +1525,87 @@ mod tests {
         let omp = fixture();
         let (status, _) = post_resume_session(&omp, &l, "/nowhere", "newer").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(omp.resumes.lock().is_empty());
+    }
+
+    /// `sessions_layout` plus one session in a directory no scanned checkout
+    /// owns, which only the cross-repo list can reach.
+    fn add_unscanned_session(t: &tempfile::TempDir) -> std::path::PathBuf {
+        let plain = t.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        write_session_fixture(
+            &t.path().join("sessions").join("-plain"),
+            "2026-01-05T00-00-00-000Z_plain.jsonl",
+            "Plain dir",
+            "plain",
+            &plain,
+            1000,
+        );
+        plain
+    }
+
+    #[tokio::test]
+    async fn past_sessions_lists_every_directory_newest_first_without_live_ones() {
+        let (t, l, path, _lock) = sessions_layout();
+        let plain = add_unscanned_session(&t);
+        let (status, body) = call(
+            router(fixture(), l),
+            Request::get("/api/past-sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let ids: Vec<_> = v["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["sessionId"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["stale", "newer", "older", "plain"]);
+        let plain_entry = &v["sessions"][3];
+        assert_eq!(plain_entry["cwd"], plain.display().to_string());
+        assert_eq!(plain_entry["displayTitle"], "Plain dir");
+        assert_eq!(v["sessions"][1]["cwd"], path);
+    }
+
+    async fn post_resume_past(
+        omp: &Arc<FakeOmp>,
+        l: &Arc<Launcher>,
+        session_id: &str,
+    ) -> StatusCode {
+        let req = Request::post("/api/past-sessions/resume")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "session_id": session_id }).to_string()))
+            .unwrap();
+        call(router(omp.clone(), l.clone()), req).await.0
+    }
+
+    #[tokio::test]
+    async fn past_session_resume_runs_in_the_cwd_recorded_by_the_session() {
+        let (t, l, _path, _lock) = sessions_layout();
+        let plain = add_unscanned_session(&t);
+        let omp = fixture();
+        assert_eq!(
+            post_resume_past(&omp, &l, "plain").await,
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(*omp.resumes.lock(), vec![(plain, "plain".to_string())]);
+        assert!(omp.stops.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn past_session_resume_rejects_live_unknown_and_traversal_ids() {
+        let (_t, l, _path, _lock) = sessions_layout();
+        let omp = fixture();
+        for bad in ["locked", "unknown-id", "../escape", ""] {
+            assert_eq!(
+                post_resume_past(&omp, &l, bad).await,
+                StatusCode::NOT_FOUND,
+                "{bad}"
+            );
+        }
         assert!(omp.resumes.lock().is_empty());
     }
 

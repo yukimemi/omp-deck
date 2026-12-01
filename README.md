@@ -180,6 +180,23 @@ running process before restarting it — and because a resumed session gets a
 new instance id,
 the dashboard needs a reload to show it (the page does this automatically).
 
+### Past sessions across all repositories
+
+The **Past sessions (all repositories)** panel lists the newest 500 sessions
+omp has saved on this machine, whichever directory they ran in — not only
+configured checkouts — with a case-insensitive filter on title and path, and a
+**Resume** button per row. Sessions held by a running omp (live lock) and
+sessions whose working directory no longer exists are left out. Resume starts
+`omp --cwd <recorded cwd> --resume=<id>` detached, like the per-repo resume in
+the New session panel.
+
+API: `GET /api/past-sessions` (`{sessions: [{sessionId, title, displayTitle,
+updatedAtMs, cwd}]}`, newest first) and `POST /api/past-sessions/resume` with
+`{"session_id": "..."}`. The server finds the session by id in omp's own
+session log and takes the directory from that record; the request never
+supplies a path. An id that is unknown, live or malformed is `404`; a failed
+launch is `502` with the error; otherwise `202`.
+
 ### How omp is launched
 
 `omp` is an interactive TUI. Tried by hand on Windows: with `CREATE_NO_WINDOW`,
