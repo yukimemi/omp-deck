@@ -50,6 +50,17 @@ code { font-family: ui-monospace, monospace; }
 #su-btn:disabled, #su-check:disabled { opacity: .5; cursor: default; }
 #su-status { margin: 0; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
 #su-status.err { color: #c92a2a; }
+details#past-sessions { min-width: 0; margin: 0 0 1rem; background: var(--card); border: 1px solid var(--line); border-radius: .6rem; padding: .6rem .8rem; }
+details#past-sessions summary { cursor: pointer; font-weight: 600; }
+#ps-filter { display: block; width: 100%; margin-top: .7rem; font: inherit; padding: .5rem; border-radius: .4rem; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+#ps-status { margin: .5rem 0 0; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+#ps-status.err { color: #c92a2a; }
+#ps-list { list-style: none; margin: .5rem 0 0; padding: 0; max-height: 60vh; overflow-y: auto; }
+#ps-list li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .5rem 0; border-top: 1px solid var(--line); }
+#ps-list li > div { min-width: 0; overflow-wrap: anywhere; }
+#ps-list .meta { margin: .1rem 0 0; }
+#ps-list button { flex: none; font: inherit; font-weight: 600; padding: .4rem .8rem; border-radius: .4rem; border: 1px solid #1971c2; background: var(--card); color: #1971c2; cursor: pointer; }
+#ps-list button:disabled { opacity: .5; cursor: default; }
 </style>
 </head>
 <body>
@@ -68,6 +79,12 @@ code { font-family: ui-monospace, monospace; }
 <button type="submit" id="ns-go" disabled>Start omp</button>
 <p id="ns-status" role="status"></p>
 </form>
+</details>
+<details id="past-sessions">
+<summary>Past sessions (all repositories)</summary>
+<input type="search" id="ps-filter" placeholder="Filter by title or path" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter past sessions by title or path">
+<p id="ps-status" role="status"></p>
+<ul id="ps-list"></ul>
 </details>
 <!--BODY-->
 <script>
@@ -252,8 +269,75 @@ code { font-family: ui-monospace, monospace; }
       return r.text().then(function (t) { say("failed (" + r.status + "): " + t, true); });
     }).catch(function (e) { say("failed: " + e, true); }).then(function () { go.disabled = !repo.value; });
   });
-  // The auto-refresh would wipe a half-filled form, so it pauses while open.
-  function maybeReload() { if (!document.hidden && !box.open) location.reload(); }
+  var past = document.getElementById("past-sessions");
+  var pastFilter = document.getElementById("ps-filter");
+  var pastList = document.getElementById("ps-list");
+  var pastStatus = document.getElementById("ps-status");
+  var pastAll = [];
+  function pastSay(text, err) { pastStatus.textContent = text; pastStatus.className = err ? "err" : ""; }
+  function lastParts(cwd) { return cwd.split(/[\\/]+/).filter(Boolean).slice(-2).join("/") || cwd; }
+  function ago(ms) {
+    var s = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (s < 60) return "just now";
+    if (s < 3600) return Math.floor(s / 60) + "m ago";
+    if (s < 86400) return Math.floor(s / 3600) + "h ago";
+    return Math.floor(s / 86400) + "d ago";
+  }
+  // Case-insensitive substring match on the title and the working directory.
+  function renderPast() {
+    var q = pastFilter.value.trim().toLowerCase();
+    var shown = pastAll.filter(function (s) {
+      return !q || (s.displayTitle + " " + s.cwd).toLowerCase().indexOf(q) !== -1;
+    });
+    pastList.textContent = "";
+    shown.forEach(function (s) {
+      var li = document.createElement("li");
+      var text = document.createElement("div");
+      var title = document.createElement("strong");
+      title.textContent = s.displayTitle;
+      var meta = document.createElement("div");
+      meta.className = "meta";
+      meta.title = s.cwd;
+      meta.textContent = lastParts(s.cwd) + " \u00b7 " + ago(s.updatedAtMs);
+      text.appendChild(title);
+      text.appendChild(meta);
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ps-resume";
+      btn.dataset.id = s.sessionId;
+      btn.textContent = "Resume";
+      li.appendChild(text);
+      li.appendChild(btn);
+      pastList.appendChild(li);
+    });
+    if (pastAll.length) pastSay(shown.length + " of " + pastAll.length + " sessions", false);
+  }
+  past.addEventListener("toggle", function () {
+    if (!past.open) return;
+    pastSay("loading...", false);
+    fetch("/api/past-sessions").then(function (r) { return r.json(); }).then(function (d) {
+      pastAll = d.sessions || [];
+      renderPast();
+      if (!pastAll.length) pastSay("No past sessions found.", false);
+    }).catch(function (e) { pastSay("could not load sessions: " + e, true); });
+  });
+  pastFilter.addEventListener("input", renderPast);
+  pastList.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("button.ps-resume");
+    if (!btn) return;
+    btn.disabled = true;
+    pastSay("resuming...", false);
+    fetch("/api/past-sessions/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: btn.dataset.id })
+    }).then(function (r) {
+      if (r.status === 202) { pastSay("resuming; it should appear below shortly", false); past.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
+      return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); btn.disabled = false; });
+    }).catch(function (e) { pastSay("failed: " + e, true); btn.disabled = false; });
+  });
+  // The auto-refresh would wipe a half-filled form or a filtered list, so it pauses while either is open.
+  function maybeReload() { if (!document.hidden && !box.open && !past.open) location.reload(); }
   setInterval(maybeReload, 15000);
   // Background/mobile tabs throttle or fully suspend the interval above, so a
   // session named while the tab was hidden (e.g. the phone screen locked)
