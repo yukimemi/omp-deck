@@ -33,3 +33,19 @@ test('Markdown does not emit raw HTML, external images or non-web links', () => 
   assert.doesNotMatch(html, /<img|href="file:/);
   assert.match(html, /<a href="https:\/\/example\.com\/" target="_blank" rel="noopener noreferrer">web<\/a>/);
 });
+
+test('assistant text remains visible when Markdown is unavailable or throws', () => {
+  const page = fs.readFileSync('src/direct.html', 'utf8');
+  const source = page.slice(page.indexOf('  function renderContent('), page.indexOf('  function identity('));
+  const text = '<em>raw</em>\n**bold**';
+  for (const renderer of ['', 'const renderMarkdown = () => { throw new Error("render failed"); };']) {
+    const content = [];
+    const renderContent = vm.runInNewContext(renderer + '\n' + source + '\nrenderContent', {
+      element: (tag, textContent, className) => ({tag, textContent, className}),
+    });
+    const parent = {append: node => content.push(node)};
+    renderContent(parent, text, true);
+    renderContent(parent, [{type: 'text', text}], true);
+    assert.deepEqual(content, Array(2).fill({tag: 'div', textContent: text, className: 'content'}));
+  }
+});

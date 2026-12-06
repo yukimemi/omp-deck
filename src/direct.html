@@ -254,9 +254,15 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function renderContent(parent, value, markdown = false) {
     const textContent = text => {
-      const node = element('div', null, markdown ? 'content markdown' : 'content');
-      if (markdown) node.innerHTML = renderMarkdown(String(text));
-      else node.textContent = String(text);
+      const node = element('div', null, 'content');
+      if (markdown) {
+        try {
+          node.innerHTML = renderMarkdown(String(text));
+          node.className = 'content markdown';
+        } catch {
+          node.textContent = String(text);
+        }
+      } else node.textContent = String(text);
       parent.append(node);
     };
     if (typeof value === 'string') { textContent(value); return; }
