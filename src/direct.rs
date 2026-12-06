@@ -30,6 +30,8 @@ const MAX_COMMAND_BYTES: usize = 20 * 1024 * 1024;
 const MAX_COMMANDS: usize = 64;
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const EXIT_RETENTION: Duration = Duration::from_secs(300);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static ID_PREFIX: LazyLock<String> = LazyLock::new(|| {
     let timestamp = SystemTime::now()
@@ -41,7 +43,7 @@ static ID_PREFIX: LazyLock<String> = LazyLock::new(|| {
 
 #[derive(Default)]
 pub struct DirectSessions {
-    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Session>>>>,
 }
 
 #[derive(Serialize)]
@@ -50,6 +52,7 @@ pub struct SessionInfo {
     pub path: String,
     pub model: Option<String>,
     pub alive: bool,
+    pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -60,6 +63,7 @@ pub struct Events {
     pub cursor: u64,
     pub reset: bool,
     pub alive: bool,
+    pub ready: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -139,9 +143,19 @@ struct QueuedCommand {
 impl DirectSessions {
     pub fn start(
         &self,
+        child: Child,
+        path: String,
+        model: Option<String>,
+    ) -> Result<String, String> {
+        self.start_with_retention(child, path, model, EXIT_RETENTION)
+    }
+
+    fn start_with_retention(
+        &self,
         mut child: Child,
         path: String,
         model: Option<String>,
+        retention: Duration,
     ) -> Result<String, String> {
         let stdin = child.stdin.take().ok_or("RPC child stdin is not piped")?;
         let stdout = child.stdout.take().ok_or("RPC child stdout is not piped")?;
@@ -169,15 +183,24 @@ impl DirectSessions {
             finished,
         });
         self.sessions.lock().unwrap().insert(id.clone(), session);
-        tokio::spawn(supervise(
-            child,
-            stdin,
-            stdout,
-            state,
-            command_rx,
-            close_rx,
-            finished_tx,
-        ));
+        let sessions = Arc::downgrade(&self.sessions);
+        let session_id = id.clone();
+        tokio::spawn(async move {
+            supervise(
+                child,
+                stdin,
+                stdout,
+                state,
+                command_rx,
+                close_rx,
+                finished_tx,
+            )
+            .await;
+            tokio::time::sleep(retention).await;
+            if let Some(sessions) = sessions.upgrade() {
+                sessions.lock().unwrap().remove(&session_id);
+            }
+        });
         Ok(id)
     }
 
@@ -191,6 +214,7 @@ impl DirectSessions {
                 path: session.path.clone(),
                 model: state.model.clone(),
                 alive: state.alive,
+                ready: state.ready,
                 error: state.error.clone(),
             });
         }
@@ -207,6 +231,7 @@ impl DirectSessions {
             cursor,
             reset,
             alive: state.alive,
+            ready: state.ready,
             error: state.error.clone(),
         })
     }
@@ -229,6 +254,9 @@ impl DirectSessions {
                         .clone()
                         .unwrap_or_else(|| "RPC child is no longer running".into()),
                 ));
+            }
+            if !state.ready {
+                return Err(DirectError::Unavailable("RPC child is not ready".into()));
             }
         }
         let dialog_response = if command["type"] == "extension_ui_response" {
@@ -891,13 +919,23 @@ fn decode_metadata<T: serde::de::DeserializeOwned>(frame: &Frame) -> Result<T, S
         .map_err(|error| format!("Invalid RPC frame metadata: {error}"))
 }
 
+async fn await_ready(
+    ready: oneshot::Receiver<bool>,
+    limit: Duration,
+) -> Result<Option<bool>, String> {
+    timeout(limit, ready)
+        .await
+        .map(|result| result.ok())
+        .map_err(|_| "Timed out waiting for RPC ready".into())
+}
+
 async fn write_stdin(
     mut stdin: ChildStdin,
     mut commands: mpsc::Receiver<QueuedCommand>,
     state: Arc<Mutex<SessionState>>,
     ready: oneshot::Receiver<bool>,
 ) -> Result<(), String> {
-    if let Ok(negotiate) = ready.await {
+    if let Some(negotiate) = await_ready(ready, STARTUP_TIMEOUT).await? {
         if negotiate {
             stdin
                 .write_all(b"{\"type\":\"negotiate_protocol\",\"protocolVersion\":2}\n")
@@ -975,7 +1013,7 @@ async fn supervise(
         }
         End::Writer(result) => {
             error = task_error(result);
-            stop_child(&mut child, false).await
+            stop_child(&mut child, error.is_some()).await
         }
         End::Close => stop_child(&mut child, false).await,
     };
@@ -1273,6 +1311,47 @@ mod tests {
         ));
         sessions.close(&id).await.unwrap();
         assert!(sessions.events(&id, 0).is_none());
+        assert!(sessions.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_ready_times_out() {
+        let (sender, receiver) = oneshot::channel();
+        assert_eq!(
+            await_ready(receiver, Duration::from_millis(10)).await,
+            Err("Timed out waiting for RPC ready".into())
+        );
+        drop(sender);
+        let (sender, receiver) = oneshot::channel();
+        sender.send(true).unwrap();
+        assert_eq!(
+            await_ready(receiver, Duration::from_secs(1)).await,
+            Ok(Some(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn exited_session_expires_without_dismiss() {
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--help")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let sessions = DirectSessions::default();
+        let id = sessions
+            .start_with_retention(child, "path".into(), None, Duration::from_millis(50))
+            .unwrap();
+        assert!(!sessions.events(&id, 0).unwrap().ready);
+        timeout(Duration::from_secs(5), async {
+            while sessions.events(&id, 0).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         assert!(sessions.list().is_empty());
     }
 }

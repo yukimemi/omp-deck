@@ -337,6 +337,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       });
       li.appendChild(text);
       li.appendChild(actions);
+      pastList.appendChild(li);
     });
     if (pastAll.length) pastSay(shown.length + " of " + pastAll.length + " sessions", false);
   }
@@ -382,7 +383,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
         title.title = s.path;
         var meta = document.createElement("p");
         meta.className = "meta";
-        meta.textContent = (s.model || "omp default") + " · " + (s.alive ? "running" : "ended") + (s.error ? " · " + s.error : "");
+        meta.textContent = (s.model || "omp default") + " · " + (s.alive ? (s.ready ? "running" : "starting") : "ended") + (s.error ? " · " + s.error : "");
         var links = document.createElement("div");
         links.className = "links";
         var chat = document.createElement("a");

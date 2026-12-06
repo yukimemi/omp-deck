@@ -104,7 +104,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   const api = '/api/direct/' + encodeURIComponent(decodeURIComponent(id));
   const key = 'omp-deck.direct.' + id;
   const nonce = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
-  let nextId = 0, cursor = 0, alive = false, connected = false, exited = false;
+  let nextId = 0, cursor = 0, alive = false, rpcReady = false, connected = false, exited = false;
   let polling = false, pollTimer, started = false, syncing = false, syncAgain = false;
   let streaming = false, compacting = false, retrying = false, unsettled = false;
   let submitting = false, readingImages = false, loadingImages = true, closing = false, sessionId = '', sessionName = '', modelName = '', thinking = '';
@@ -142,13 +142,13 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     }
   }
   function updateControls() {
-    const ready = alive && connected && !closing;
-    $('status').textContent = exited ? 'Session ended' : closing ? 'Closing…' : !connected ? 'Connecting / reconnecting…' : !alive ? 'Connecting…' : compacting ? 'Compacting…' : retrying ? 'Retrying…' : streaming ? 'Streaming…' : unsettled ? 'Background work…' : 'Ready';
+    const ready = alive && rpcReady && connected && !closing;
+    $('status').textContent = exited ? 'Session ended' : closing ? 'Closing…' : !connected ? 'Connecting / reconnecting…' : !rpcReady ? 'Starting omp…' : compacting ? 'Compacting…' : retrying ? 'Retrying…' : streaming ? 'Streaming…' : unsettled ? 'Background work…' : 'Ready';
     $('session-meta').textContent = sessionId;
     $('session-meta').title = sessionId;
     $('title').textContent = sessionName || 'Direct chat';
     $('model').textContent = modelName ? modelName + (thinking ? ' · ' + thinking : '') : 'Model';
-    $('close').disabled = !ready;
+    $('close').disabled = !alive || !connected || closing;
     $('model').disabled = !ready;
     $('slash-help').disabled = !ready;
     $('abort').disabled = !ready || !(streaming || compacting || retrying || unsettled || submitting);
@@ -181,7 +181,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function request(command, {apply, timeout = 120000, ticket} = {}) {
     const requestId = nonce + '-' + (++nextId);
-    if (!alive || exited) return Promise.reject(new Error('Session is not running.'));
+    if (!alive || !rpcReady || exited) return Promise.reject(new Error('Session is not ready.'));
     if (ticket) promptTickets.set(requestId, ticket);
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => finishRequest(requestId, new Error('No RPC response received. Check the conversation before retrying.')), timeout);
@@ -357,7 +357,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     flushRecords();
   }
   async function syncHistory() {
-    if (!alive || exited) return;
+    if (!alive || !rpcReady || exited) return;
     if (syncing) { syncAgain = true; return; }
     syncing = true;
     const state = request({type: 'get_state'}, {apply: applyState, timeout: 30000}).catch(e => notice('State: ' + e.message, true));
@@ -382,7 +382,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       if (syncAgain) { syncAgain = false; syncHistory(); }
     }
   }
-  function refreshState() { if (alive) request({type: 'get_state'}, {apply: applyState}).catch(e => notice(e.message, true)); }
+  function refreshState() { if (alive && rpcReady) request({type: 'get_state'}, {apply: applyState}).catch(e => notice(e.message, true)); }
   function toolEvent(frame) {
     const toolId = frame.toolCallId || frame.id || frame.toolName;
     let entry = tools.get(toolId);
@@ -469,7 +469,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     try {
       const data = await http(api + '/events?after=' + cursor);
       const recoveringRequests = data.reset ? Array.from(pending.keys()) : [];
-      connected = true; alive = !!data.alive;
+      connected = true; alive = !!data.alive; rpcReady = !!data.ready;
       if (data.reset) {
         notice('Replay gap — restoring current history.');
         // A reset also replays every still-unanswered extension request.
@@ -492,7 +492,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       }
       cursor = data.cursor;
       flushRecords(); showNextDialog();
-      if (alive && (!started || data.reset)) { started = true; syncHistory(); }
+      if (alive && rpcReady && (!started || data.reset)) { started = true; syncHistory(); }
       if (!alive) endSession(data.error);
       if (atBottom) thread.scrollTop = thread.scrollHeight;
     } catch (e) {
@@ -732,7 +732,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     }
   }
   function showNextDialog() {
-    if (currentDialog || !dialogs.size || exited || !alive) return;
+    if (currentDialog || !dialogs.size || exited || !alive || !rpcReady) return;
     const frame = dialogs.values().next().value;
     if (frame.responding) return;
     currentDialog = frame.id;
