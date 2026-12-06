@@ -17,7 +17,7 @@ const REMOTE_FAIL_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Parser)]
 #[command(
     version,
-    about = "Dashboard for the live omp collab sessions on this machine"
+    about = "Web dashboard for local omp Direct and collab sessions"
 )]
 struct Cli {
     /// Path to the omp executable (default: look it up on PATH)
@@ -41,7 +41,7 @@ enum Command {
         #[arg(long, env = "OMP_DECK_DISCORD_WEBHOOK")]
         discord_webhook: Option<String>,
     },
-    /// Print the live sessions on the terminal
+    /// Print the live collab sessions on the terminal
     List {
         /// Print the parsed model as JSON
         #[arg(long)]

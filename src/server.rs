@@ -1,6 +1,7 @@
-//! HTTP layer. Nothing is cached and nothing is logged: link URLs are secrets
-//! that only ever appear in a `Location` header, fetched fresh per request.
+//! HTTP layer. Collab link URLs are secrets that only ever appear in a
+//! fresh Location header. Direct chat state lives in the RPC session manager.
 
+use crate::direct::{DirectError, DirectSessions};
 use crate::model::Host;
 use crate::omp::{Access, Omp, OmpError, resume_target};
 use crate::remote;
@@ -10,7 +11,7 @@ use crate::update::{RealUpdater, SelfUpdater, UpdateStatus};
 use crate::view;
 use axum::{
     Json, Router,
-    extract::{FromRef, Path, State},
+    extract::{DefaultBodyLimit, FromRef, Path, Query, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware,
     response::{Html, IntoResponse, Response},
@@ -49,6 +50,7 @@ pub struct AppState {
     /// already running -- an install replaces the on-disk binary and then
     /// restarts the process, so two overlapping ones would race each other.
     pub update_in_progress: Arc<AtomicBool>,
+    pub direct: Arc<DirectSessions>,
 }
 
 impl FromRef<AppState> for Shared {
@@ -80,6 +82,14 @@ pub fn router_with_updater(
         .route("/api/models", get(api_models))
         .route("/api/sessions", post(api_start))
         .route("/api/sessions/{instance_id}", delete(api_stop))
+        .route("/api/direct", get(api_direct_list).post(api_direct_start))
+        .route("/direct/{id}", get(direct_page))
+        .route("/api/direct/{id}", delete(api_direct_close))
+        .route("/api/direct/{id}/events", get(api_direct_events))
+        .route(
+            "/api/direct/{id}/command",
+            post(api_direct_command).layer(DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
         .route("/api/sessions/{instance_id}/resume", post(api_resume))
         .route("/api/repos/{path}/sessions", get(api_repo_sessions))
         .route(
@@ -99,6 +109,7 @@ pub fn router_with_updater(
             updater,
             restart_tx,
             update_in_progress: Arc::new(AtomicBool::new(false)),
+            direct: Arc::new(DirectSessions::default()),
         })
 }
 
@@ -148,38 +159,67 @@ struct StartRequest {
     model: Option<String>,
 }
 
-async fn api_start(
-    State(omp): State<Shared>,
-    State(l): State<Arc<Launcher>>,
-    Json(req): Json<StartRequest>,
-) -> Response {
+enum LaunchError {
+    Invalid(StatusCode, &'static str),
+    Clone(String),
+}
+
+impl IntoResponse for LaunchError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Invalid(status, message) => plain(status, message),
+            Self::Clone(error) => {
+                (StatusCode::BAD_GATEWAY, Json(json!({ "error": error }))).into_response()
+            }
+        }
+    }
+}
+
+async fn launch_target(
+    l: &Launcher,
+    req: StartRequest,
+) -> Result<(String, Option<String>), LaunchError> {
     // Only ever start omp in a checkout the scan itself just listed (or one
     // cloned from a repository gh just listed), with a model the config names;
     // the values passed on are ours, not the request's.
     let model = match req.model.as_deref() {
         None | Some("") => None,
         Some(m) => match l.models.iter().find(|c| c.as_str() == m) {
-            Some(c) => Some(c.as_str()),
-            None => return plain(StatusCode::BAD_REQUEST, "not a configured model"),
+            Some(c) => Some(c.clone()),
+            None => {
+                return Err(LaunchError::Invalid(
+                    StatusCode::BAD_REQUEST,
+                    "not a configured model",
+                ));
+            }
         },
     };
     let cwd = match (req.path, req.remote) {
         (Some(path), None) => {
             let repos = l.repos.get().await;
             let Some(repo) = repos.iter().find(|r| r.path == path) else {
-                return plain(StatusCode::NOT_FOUND, "not a known checkout");
+                return Err(LaunchError::Invalid(
+                    StatusCode::NOT_FOUND,
+                    "not a known checkout",
+                ));
             };
             repo.path.clone()
         }
         (None, Some(name)) => {
             if remote::split_name(&name).is_none() {
-                return plain(StatusCode::BAD_REQUEST, "invalid repository name");
+                return Err(LaunchError::Invalid(
+                    StatusCode::BAD_REQUEST,
+                    "invalid repository name",
+                ));
             }
             if !l.remote.get().await.contains(&name) {
-                return plain(StatusCode::NOT_FOUND, "not a known remote repository");
+                return Err(LaunchError::Invalid(
+                    StatusCode::NOT_FOUND,
+                    "not a known remote repository",
+                ));
             }
             if !l.repos.has_roots() {
-                return plain(StatusCode::BAD_REQUEST, NO_ROOTS_HINT);
+                return Err(LaunchError::Invalid(StatusCode::BAD_REQUEST, NO_ROOTS_HINT));
             }
             match l
                 .remote
@@ -187,25 +227,178 @@ async fn api_start(
                 .await
             {
                 Ok(path) => path,
-                Err(e) => {
-                    return (StatusCode::BAD_GATEWAY, Json(json!({ "error": e }))).into_response();
-                }
+                Err(e) => return Err(LaunchError::Clone(e)),
             }
         }
         _ => {
-            return plain(
+            return Err(LaunchError::Invalid(
                 StatusCode::BAD_REQUEST,
                 "give exactly one of path and remote",
-            );
+            ));
         }
     };
-    match omp.start(std::path::Path::new(&cwd), model).await {
+    Ok((cwd, model))
+}
+
+async fn api_start(
+    State(omp): State<Shared>,
+    State(l): State<Arc<Launcher>>,
+    Json(req): Json<StartRequest>,
+) -> Response {
+    let (cwd, model) = match launch_target(&l, req).await {
+        Ok(target) => target,
+        Err(error) => return error.into_response(),
+    };
+    match omp
+        .start(std::path::Path::new(&cwd), model.as_deref())
+        .await
+    {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "started": true }))).into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectStartRequest {
+    path: Option<String>,
+    remote: Option<String>,
+    model: Option<String>,
+    resume: Option<String>,
+}
+
+async fn api_direct_start(
+    State(state): State<AppState>,
+    Json(req): Json<DirectStartRequest>,
+) -> Response {
+    let (cwd, model) = if let Some(id) = &req.resume {
+        if req.remote.is_some() || req.model.is_some() {
+            return plain(
+                StatusCode::BAD_REQUEST,
+                "resume restores the saved model and directory",
+            );
+        }
+        let Some(root) = state.launcher.sessions_root.clone() else {
+            return plain(StatusCode::NOT_FOUND, "no resumable session with that id");
+        };
+        let cwd = if let Some(path) = req.path {
+            let repos = state.launcher.repos.get().await;
+            let Some(repo) = repos.iter().find(|r| r.path == path) else {
+                return plain(StatusCode::NOT_FOUND, "not a known checkout");
+            };
+            let home = state.launcher.home.clone();
+            let cwd = repo.path.clone();
+            let wanted = id.clone();
+            let found = tokio::task::spawn_blocking(move || {
+                sessions::list(&root, home.as_deref(), std::path::Path::new(&cwd))
+                    .iter()
+                    .any(|entry| entry.session_id == wanted)
+            })
+            .await
+            .unwrap_or(false);
+            if !found {
+                return plain(StatusCode::NOT_FOUND, "no resumable session with that id");
+            }
+            repo.path.clone()
+        } else {
+            let id = id.clone();
+            let found = tokio::task::spawn_blocking(move || sessions::find_past(&root, &id))
+                .await
+                .unwrap_or_default();
+            let Some(found) = found else {
+                return plain(StatusCode::NOT_FOUND, "no resumable session with that id");
+            };
+            found.cwd
+        };
+        (cwd, None)
+    } else {
+        match launch_target(
+            &state.launcher,
+            StartRequest {
+                path: req.path,
+                remote: req.remote,
+                model: req.model,
+            },
+        )
+        .await
+        {
+            Ok(target) => target,
+            Err(error) => return error.into_response(),
+        }
+    };
+    let child = match state.omp.spawn_direct(
+        std::path::Path::new(&cwd),
+        model.as_deref(),
+        req.resume.as_deref(),
+    ) {
+        Ok(child) => child,
+        Err(e) => return plain(StatusCode::BAD_GATEWAY, &e.to_string()),
+    };
+    match state.direct.start(child, cwd, model) {
+        Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "id": id }))).into_response(),
+        Err(e) => plain(StatusCode::BAD_GATEWAY, &e),
+    }
+}
+
+async fn api_direct_list(State(state): State<AppState>) -> Response {
+    Json(json!({ "sessions": state.direct.list() })).into_response()
+}
+
+async fn direct_page(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    if !state.direct.list().iter().any(|session| session.id == id) {
+        return plain(StatusCode::NOT_FOUND, "no such Direct session");
+    }
+    (
+        [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")],
+        Html(include_str!("direct.html")),
+    ).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct DirectCursor {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn api_direct_events(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(cursor): Query<DirectCursor>,
+) -> Response {
+    match state.direct.events(&id, cursor.after) {
+        Some(events) => Json(events).into_response(),
+        None => plain(StatusCode::NOT_FOUND, "no such Direct session"),
+    }
+}
+
+fn direct_error(error: DirectError) -> Response {
+    let status = match &error {
+        DirectError::NotFound => StatusCode::NOT_FOUND,
+        DirectError::Invalid(_) => StatusCode::BAD_REQUEST,
+        DirectError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+    };
+    plain(status, &error.to_string())
+}
+
+async fn api_direct_command(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(command): Json<serde_json::Value>,
+) -> Response {
+    match state.direct.send(&id, command).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => direct_error(e),
+    }
+}
+
+async fn api_direct_close(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    match state.direct.close(&id).await {
+        Ok(()) => StatusCode::ACCEPTED.into_response(),
+        Err(e) => direct_error(e),
     }
 }
 
@@ -646,6 +839,15 @@ mod tests {
                 .push((cwd.to_path_buf(), session_id.to_string()));
             Ok(())
         }
+        fn spawn_direct(
+            &self,
+            _cwd: &std::path::Path,
+            _model: Option<&str>,
+            _resume: Option<&str>,
+        ) -> Result<tokio::process::Child, OmpError> {
+            self.calls.lock().push("direct");
+            Err(OmpError::Spawn("Direct launch unavailable".into()))
+        }
     }
 
     struct FakeUpdater {
@@ -1049,6 +1251,56 @@ mod tests {
             .body(Body::from(body.to_string()))
             .unwrap();
         call(router(omp.clone(), l.clone()), req).await
+    }
+
+    #[tokio::test]
+    async fn direct_start_uses_the_same_checkout_and_model_constraints_as_collab() {
+        let (_t, l, path) = one_checkout();
+        let omp = fixture();
+        let app = router(omp.clone(), l);
+        for (body, expected) in [
+            (json!({"path": "--help"}), StatusCode::NOT_FOUND),
+            (
+                json!({"path": path, "model": "unconfigured"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"path": path, "remote": "o/r"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"path": path, "model": "opus"}),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let req = Request::post("/api/direct")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(call(app.clone(), req).await.0, expected);
+        }
+        assert_eq!(*omp.calls.lock(), vec!["direct"]);
+        assert!(omp.starts.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_routes_cannot_act_on_unknown_sessions() {
+        let app = router(fixture(), launcher(Vec::new(), &[]));
+        for request in [
+            Request::get("/direct/unknown").body(Body::empty()).unwrap(),
+            Request::get("/api/direct/unknown/events?after=0")
+                .body(Body::empty())
+                .unwrap(),
+            Request::post("/api/direct/unknown/command")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"type":"get_state"}"#))
+                .unwrap(),
+            Request::delete("/api/direct/unknown")
+                .body(Body::empty())
+                .unwrap(),
+        ] {
+            assert_eq!(call(app.clone(), request).await.0, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
@@ -1606,6 +1858,39 @@ mod tests {
                 "{bad}"
             );
         }
+        assert!(omp.resumes.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_resume_uses_saved_session_and_rejects_live_or_unknown_ids() {
+        let (_t, l, path, _lock) = sessions_layout();
+        let omp = fixture();
+        let app = router(omp.clone(), l);
+        for (body, expected) in [
+            (json!({"resume":"locked"}), StatusCode::NOT_FOUND),
+            (json!({"resume":"../escape"}), StatusCode::NOT_FOUND),
+            (json!({"resume":"unknown-id"}), StatusCode::NOT_FOUND),
+            (
+                json!({"resume":"newer","path":"not a checkout"}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({"resume":"locked","path":path}),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                json!({"resume":"newer","path":path}),
+                StatusCode::BAD_GATEWAY,
+            ),
+            (json!({"resume":"newer"}), StatusCode::BAD_GATEWAY),
+        ] {
+            let req = Request::post("/api/direct")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            assert_eq!(call(app.clone(), req).await.0, expected, "{body}");
+        }
+        assert_eq!(*omp.calls.lock(), vec!["direct", "direct"]);
         assert!(omp.resumes.lock().is_empty());
     }
 

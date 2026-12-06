@@ -1,10 +1,11 @@
-//! omp-deck: a small dashboard for the live `omp` collab sessions on this machine.
+//! omp-deck: a dashboard for Direct and collab `omp` sessions on this machine.
 //!
 //! Pure logic (`model`, `view`, `bind`'s chooser) is kept apart from the I/O
 //! layers (`omp`, `server`) so it can be unit tested without a process or a socket.
 
 pub mod bind;
 pub mod config;
+pub mod direct;
 pub mod model;
 pub mod notify;
 pub mod omp;

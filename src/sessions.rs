@@ -113,10 +113,10 @@ fn cwd_matches(repo_path: &Path, record_cwd: &str) -> bool {
 /// unreadable directory, or a file this module cannot parse, contributes
 /// nothing rather than failing the whole list.
 ///
-/// For a `repo_path` under `$HOME`, this looks only inside the one directory
-/// [`sanitize_cwd`] derives -- confirmed against a real `omp`. For a
-/// `repo_path` outside `$HOME` (or with no `$HOME` resolved at all), there is
-/// no confirmed naming rule to derive that one directory from, so every
+/// For a `repo_path` under `$HOME`, look in the home-relative directory and,
+/// for temporary checkouts, OMP's `-tmp-…` alias. For a `repo_path` outside
+/// `$HOME` (or with no `$HOME` resolved at all), there is
+/// no general naming rule to derive that directory from, so every
 /// project directory under `sessions_root` is scanned instead; this is still
 /// safe because every candidate file is cross-checked against its own
 /// recorded `cwd`, exactly as in the single-directory case, so a session
@@ -124,11 +124,30 @@ fn cwd_matches(repo_path: &Path, record_cwd: &str) -> bool {
 pub fn list(sessions_root: &Path, home: Option<&Path>, repo_path: &Path) -> Vec<SessionEntry> {
     let mut out = Vec::new();
     match home.filter(|h| repo_path.starts_with(h)) {
-        Some(home) => collect_dir(
-            &sessions_root.join(sanitize_cwd(home, repo_path)),
-            repo_path,
-            &mut out,
-        ),
+        Some(home) => {
+            let dir = sessions_root.join(sanitize_cwd(home, repo_path));
+            collect_dir(&dir, repo_path, &mut out);
+            let temp = std::env::temp_dir();
+            let suffix = if repo_path.starts_with(&temp) {
+                Some(sanitize_cwd(&temp, repo_path))
+            } else {
+                temp.canonicalize()
+                    .ok()
+                    .zip(repo_path.canonicalize().ok())
+                    .filter(|(temp, repo)| repo.starts_with(temp))
+                    .map(|(temp, repo)| sanitize_cwd(&temp, &repo))
+            };
+            if let Some(suffix) = suffix {
+                let alias = sessions_root.join(if suffix == "-" {
+                    "-tmp".to_owned()
+                } else {
+                    format!("-tmp{suffix}")
+                });
+                if alias != dir {
+                    collect_dir(&alias, repo_path, &mut out);
+                }
+            }
+        }
         None => {
             if let Ok(entries) = std::fs::read_dir(sessions_root) {
                 for entry in entries.flatten() {
@@ -178,7 +197,7 @@ struct Candidate {
 
 /// Appends every `<timestamp>_<id>.jsonl` file in one project directory to
 /// `out`. A missing/unreadable directory contributes nothing.
-fn candidates(dir: &Path, out: &mut Vec<Candidate>) {
+fn candidates(dir: &Path, only_id: Option<&str>, out: &mut Vec<Candidate>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -197,6 +216,9 @@ fn candidates(dir: &Path, out: &mut Vec<Candidate>) {
         let Some((_, filename_id)) = stem.split_once('_') else {
             continue;
         };
+        if only_id.is_some_and(|id| id != filename_id) {
+            continue;
+        }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
@@ -239,7 +261,7 @@ fn read_candidate(c: &Candidate) -> Option<(SessionEntry, String)> {
 /// to `out`. A missing/unreadable directory contributes nothing.
 fn collect_dir(dir: &Path, repo_path: &Path, out: &mut Vec<SessionEntry>) {
     let mut found = Vec::new();
-    candidates(dir, &mut found);
+    candidates(dir, None, &mut found);
     out.extend(found.iter().filter_map(|c| {
         let (entry, cwd) = read_candidate(c)?;
         cwd_matches(repo_path, &cwd).then_some(entry)
@@ -256,13 +278,13 @@ pub struct PastSession {
 }
 
 /// Every project directory under `sessions_root`.
-fn all_candidates(sessions_root: &Path) -> Vec<Candidate> {
+fn all_candidates(sessions_root: &Path, only_id: Option<&str>) -> Vec<Candidate> {
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(sessions_root) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                candidates(&path, &mut found);
+                candidates(&path, only_id, &mut found);
             }
         }
     }
@@ -276,7 +298,7 @@ fn all_candidates(sessions_root: &Path) -> Vec<Candidate> {
 /// missing one cannot start. Files are ordered by mtime before any is
 /// opened, so a long history costs `limit` reads, not one per file.
 pub fn list_all(sessions_root: &Path, limit: usize) -> Vec<PastSession> {
-    let mut found = all_candidates(sessions_root);
+    let mut found = all_candidates(sessions_root, None);
     found.sort_by_key(|c| std::cmp::Reverse(c.updated_at_ms));
     found.iter().filter_map(past_session).take(limit).collect()
 }
@@ -285,9 +307,8 @@ pub fn list_all(sessions_root: &Path, limit: usize) -> Vec<PastSession> {
 /// [`list_all`]; re-checked on every call so a session that went live or
 /// vanished since it was listed is not found.
 pub fn find_past(sessions_root: &Path, session_id: &str) -> Option<PastSession> {
-    all_candidates(sessions_root)
+    all_candidates(sessions_root, Some(session_id))
         .iter()
-        .filter(|c| c.filename_id == session_id)
         .find_map(past_session)
 }
 
@@ -339,6 +360,31 @@ mod tests {
             "-src-x-y"
         );
         assert_eq!(sanitize_cwd(home, home), "-");
+    }
+
+    #[test]
+    fn finds_omp_tmp_alias_for_a_checkout_under_home() {
+        let temp = std::env::temp_dir();
+        let t = tempfile::tempdir_in(&temp).unwrap();
+        let repo = t.path().join("project");
+        std::fs::create_dir_all(&repo).unwrap();
+        let root = t.path().join("sessions");
+        let name = format!(
+            "-tmp-{}-project",
+            t.path().file_name().unwrap().to_string_lossy()
+        );
+        let dir = root.join(name);
+        write_session(
+            &dir,
+            "2026-01-01T00-00-00-000Z_temporary.jsonl",
+            None,
+            "temporary",
+            &repo,
+            1,
+        );
+        let entries = list(&root, Some(&temp), &repo);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].session_id, "temporary");
     }
 
     #[test]

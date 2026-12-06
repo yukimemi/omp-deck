@@ -285,6 +285,14 @@ mod tests {
         ) -> Result<(), crate::omp::OmpError> {
             unreachable!("notify never resumes sessions")
         }
+        fn spawn_direct(
+            &self,
+            _cwd: &std::path::Path,
+            _model: Option<&str>,
+            _resume: Option<&str>,
+        ) -> Result<tokio::process::Child, crate::omp::OmpError> {
+            unreachable!("notify never starts Direct sessions")
+        }
     }
 
     /// End-to-end: a real HTTP POST lands on a real local server, with the

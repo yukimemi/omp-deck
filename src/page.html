@@ -61,6 +61,10 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 #ps-list .meta { margin: .1rem 0 0; }
 #ps-list button { flex: none; font: inherit; font-weight: 600; padding: .4rem .8rem; border-radius: .4rem; border: 1px solid #1971c2; background: var(--card); color: #1971c2; cursor: pointer; }
 #ps-list button:disabled { opacity: .5; cursor: default; }
+#direct-sessions { margin: 0 0 1rem; }
+#direct-sessions h2 { font-size: 1rem; margin: 0 0 .5rem; }
+#direct-list h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
+.direct-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 </style>
 </head>
 <body>
@@ -73,6 +77,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 <details id="new-session">
 <summary>New session</summary>
 <form id="ns-form">
+<label>Connection <select id="ns-mode"><option value="collab">Collab (remote room)</option><option value="direct">Direct (local Web Chat)</option></select></label>
 <label>Repository <input type="search" id="ns-filter" placeholder="Filter by name or path" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter repositories by name or path"><select id="ns-repo" required></select></label>
 <label id="ns-resume-label" hidden>Resume a past session <select id="ns-resume"><option value="">(start new session)</option></select></label>
 <label id="ns-model-label" hidden>Model <select id="ns-model"><option value="">(omp default)</option></select></label>
@@ -80,6 +85,10 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 <p id="ns-status" role="status"></p>
 </form>
 </details>
+<section id="direct-sessions">
+<h2>Direct sessions</h2>
+<div id="direct-list" class="grid"></div>
+</section>
 <details id="past-sessions">
 <summary>Past sessions (all repositories)</summary>
 <input type="search" id="ps-filter" placeholder="Filter by title or path" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter past sessions by title or path">
@@ -127,7 +136,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   document.addEventListener("visibilitychange", function () { if (!document.hidden) checkUpdate(false); });
   window.addEventListener("focus", function () { checkUpdate(false); });
   suBtn.addEventListener("click", function () {
-    if (!window.confirm("Check for a newer omp-deck release and restart onto it if found? The dashboard is briefly unreachable during the restart.")) return;
+    if (!window.confirm("Check for a newer omp-deck release and restart onto it if found? Direct sessions will end; Collab sessions are unaffected. You can resume saved sessions later.")) return;
     if (suBusy) return;
     suBusy = true;
     suCheck.disabled = true;
@@ -156,6 +165,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   var modelLabel = document.getElementById("ns-model-label");
   var resume = document.getElementById("ns-resume");
   var resumeLabel = document.getElementById("ns-resume-label");
+  var mode = document.getElementById("ns-mode");
   var go = document.getElementById("ns-go");
   var status = document.getElementById("ns-status");
   var loaded = false;
@@ -201,7 +211,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
     resume.textContent = "";
     resume.appendChild(opt("", "(start new session)"));
     resumeLabel.hidden = true;
-    go.textContent = "Start omp";
+    updateLaunchLabel();
     if (!repo.value || isRemote()) return; // nothing cloned yet, so no past sessions
     fetch("/api/repos/" + encodeURIComponent(repo.value) + "/sessions")
       .then(function (r) { return r.json(); })
@@ -214,9 +224,11 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       .catch(function () { resumeLabel.hidden = true; });
   }
   repo.addEventListener("change", maybeLoadSessions);
-  resume.addEventListener("change", function () {
-    go.textContent = resume.value ? "Resume omp" : "Start omp";
-  });
+  function updateLaunchLabel() {
+    go.textContent = (resume.value ? "Resume " : "Start ") + (mode.value === "direct" ? "Direct" : "omp");
+  }
+  resume.addEventListener("change", updateLaunchLabel);
+  mode.addEventListener("change", updateLaunchLabel);
   // The server's first GitHub listing was still running: ask again shortly so
   // the remote entries appear without reopening the form.
   function pollRepos(left) {
@@ -251,7 +263,16 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
     go.disabled = true;
     var sessionId = isRemote() ? "" : resume.value;
     say(sessionId ? "resuming..." : isRemote() ? "cloning..." : "starting...", false);
-    var req = sessionId
+    var direct = mode.value === "direct";
+    var req = direct
+      ? fetch("/api/direct", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(sessionId ? { path: repo.value, resume: sessionId } : isRemote()
+            ? { remote: repo.value.slice(7), model: model.value || null }
+            : { path: repo.value, model: model.value || null })
+        })
+      : sessionId
       ? fetch("/api/repos/" + encodeURIComponent(repo.value) + "/sessions/resume", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -265,6 +286,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
             : { path: repo.value, model: model.value || null })
         });
     req.then(function (r) {
+      if (r.status === 202 && direct) return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); });
       if (r.status === 202) { say((sessionId ? "resuming" : "started") + "; it should appear below shortly", false); box.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
       return r.text().then(function (t) { say("failed (" + r.status + "): " + t, true); });
     }).catch(function (e) { say("failed: " + e, true); }).then(function () { go.disabled = !repo.value; });
@@ -301,13 +323,20 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       meta.textContent = lastParts(s.cwd) + " \u00b7 " + ago(s.updatedAtMs);
       text.appendChild(title);
       text.appendChild(meta);
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "ps-resume";
-      btn.dataset.id = s.sessionId;
-      btn.textContent = "Resume";
+      var actions = document.createElement("div");
+      actions.className = "direct-actions";
+      ["Collab", "Direct"].forEach(function (kind) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "ps-resume";
+        btn.dataset.id = s.sessionId;
+        btn.dataset.mode = kind.toLowerCase();
+        btn.textContent = kind;
+        btn.title = "Resume in " + kind;
+        actions.appendChild(btn);
+      });
       li.appendChild(text);
-      li.appendChild(btn);
+      li.appendChild(actions);
       pastList.appendChild(li);
     });
     if (pastAll.length) pastSay(shown.length + " of " + pastAll.length + " sessions", false);
@@ -325,17 +354,67 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   pastList.addEventListener("click", function (ev) {
     var btn = ev.target.closest("button.ps-resume");
     if (!btn) return;
-    btn.disabled = true;
+    var buttons = btn.parentElement.querySelectorAll("button");
+    buttons.forEach(function (b) { b.disabled = true; });
+    var direct = btn.dataset.mode === "direct";
     pastSay("resuming...", false);
-    fetch("/api/past-sessions/resume", {
+    fetch(direct ? "/api/direct" : "/api/past-sessions/resume", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ session_id: btn.dataset.id })
+      body: JSON.stringify(direct ? { resume: btn.dataset.id } : { session_id: btn.dataset.id })
     }).then(function (r) {
+      if (r.status === 202 && direct) return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); });
       if (r.status === 202) { pastSay("resuming; it should appear below shortly", false); past.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
-      return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); btn.disabled = false; });
-    }).catch(function (e) { pastSay("failed: " + e, true); btn.disabled = false; });
+      return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); buttons.forEach(function (b) { b.disabled = false; }); });
+    }).catch(function (e) { pastSay("failed: " + e, true); buttons.forEach(function (b) { b.disabled = false; }); });
   });
+  var directList = document.getElementById("direct-list");
+  function loadDirect() {
+    fetch("/api/direct").then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    }).then(function (data) {
+      directList.textContent = "";
+      (data.sessions || []).forEach(function (s) {
+        var card = document.createElement("article");
+        card.className = "card";
+        var title = document.createElement("h3");
+        title.textContent = lastParts(s.path);
+        title.title = s.path;
+        var meta = document.createElement("p");
+        meta.className = "meta";
+        meta.textContent = (s.model || "omp default") + " · " + (s.alive ? (s.ready ? "running" : "starting") : "ended") + (s.error ? " · " + s.error : "");
+        var links = document.createElement("div");
+        links.className = "links";
+        var chat = document.createElement("a");
+        chat.className = "control";
+        chat.href = "/direct/" + encodeURIComponent(s.id);
+        chat.textContent = "Chat";
+        var close = document.createElement("button");
+        close.type = "button";
+        close.className = "direct-close";
+        close.textContent = s.alive ? "Close" : "Dismiss";
+        close.addEventListener("click", function () {
+          if (s.alive && !window.confirm("End this Direct omp session?")) return;
+          close.disabled = true;
+          fetch("/api/direct/" + encodeURIComponent(s.id), { method: "DELETE" }).then(function (r) {
+            if (!r.ok) return r.text().then(function (t) { throw new Error(t); });
+            loadDirect();
+          }).catch(function (e) { window.alert("Failed: " + e); close.disabled = false; });
+        });
+        links.append(chat, close);
+        card.append(title, meta, links);
+        directList.appendChild(card);
+      });
+      if (!directList.children.length) {
+        var note = document.createElement("p");
+        note.className = "note";
+        note.textContent = "No Direct sessions.";
+        directList.appendChild(note);
+      }
+    }).catch(function (e) { directList.textContent = "Could not load Direct sessions: " + e; });
+  }
+  loadDirect();
   // The auto-refresh would wipe a half-filled form or a filtered list, so it pauses while either is open.
   function maybeReload() { if (!document.hidden && !box.open && !past.open) location.reload(); }
   setInterval(maybeReload, 15000);
