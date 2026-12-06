@@ -27,8 +27,9 @@ h1 { font-size: 1.2rem; margin: 0 0 1rem; }
 .links { display: flex; flex-wrap: wrap; gap: .5rem; margin: .7rem 0 0; }
 .links > a, .links > button { flex: 1 0 auto; min-width: 4.5rem; white-space: nowrap; text-align: center; padding: .5rem .75rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--card); color: inherit; text-decoration: none; font: inherit; font-weight: 600; cursor: pointer; }
 .links a.control { background: var(--fg); color: var(--bg); }
-.links button.stop { border-color: #c92a2a; color: #c92a2a; }
+.links button.stop, .links button.direct-close { border-color: #c92a2a; color: #c92a2a; }
 .links button.resume { border-color: #1971c2; color: #1971c2; }
+.links button.to-direct, .links button.to-collab { border-color: #2f9e44; color: #2f9e44; }
 .links button:disabled { opacity: .5; cursor: default; }
 .note { padding: 1rem; border: 1px dashed var(--line); border-radius: .6rem; color: var(--muted); }
 .error { padding: 1rem; border: 2px solid #c92a2a; border-radius: .6rem; }
@@ -61,9 +62,6 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 #ps-list .meta { margin: .1rem 0 0; }
 #ps-list button { flex: none; font: inherit; font-weight: 600; padding: .4rem .8rem; border-radius: .4rem; border: 1px solid #1971c2; background: var(--card); color: #1971c2; cursor: pointer; }
 #ps-list button:disabled { opacity: .5; cursor: default; }
-#direct-sessions { margin: 0 0 1rem; }
-#direct-sessions h2 { font-size: 1rem; margin: 0 0 .5rem; }
-#direct-list h3 { margin: 0; font-size: 1.05rem; overflow-wrap: anywhere; }
 .direct-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 </style>
 </head>
@@ -85,10 +83,6 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 <p id="ns-status" role="status"></p>
 </form>
 </details>
-<section id="direct-sessions">
-<h2>Direct sessions</h2>
-<div id="direct-list" class="grid"></div>
-</section>
 <details id="past-sessions">
 <summary>Past sessions (all repositories)</summary>
 <input type="search" id="ps-filter" placeholder="Filter by title or path" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter past sessions by title or path">
@@ -368,53 +362,6 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); buttons.forEach(function (b) { b.disabled = false; }); });
     }).catch(function (e) { pastSay("failed: " + e, true); buttons.forEach(function (b) { b.disabled = false; }); });
   });
-  var directList = document.getElementById("direct-list");
-  function loadDirect() {
-    fetch("/api/direct").then(function (r) {
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return r.json();
-    }).then(function (data) {
-      directList.textContent = "";
-      (data.sessions || []).forEach(function (s) {
-        var card = document.createElement("article");
-        card.className = "card";
-        var title = document.createElement("h3");
-        title.textContent = lastParts(s.path);
-        title.title = s.path;
-        var meta = document.createElement("p");
-        meta.className = "meta";
-        meta.textContent = (s.model || "omp default") + " · " + (s.alive ? (s.ready ? "running" : "starting") : "ended") + (s.error ? " · " + s.error : "");
-        var links = document.createElement("div");
-        links.className = "links";
-        var chat = document.createElement("a");
-        chat.className = "control";
-        chat.href = "/direct/" + encodeURIComponent(s.id);
-        chat.textContent = "Chat";
-        var close = document.createElement("button");
-        close.type = "button";
-        close.className = "direct-close";
-        close.textContent = s.alive ? "Close" : "Dismiss";
-        close.addEventListener("click", function () {
-          if (s.alive && !window.confirm("End this Direct omp session?")) return;
-          close.disabled = true;
-          fetch("/api/direct/" + encodeURIComponent(s.id), { method: "DELETE" }).then(function (r) {
-            if (!r.ok) return r.text().then(function (t) { throw new Error(t); });
-            loadDirect();
-          }).catch(function (e) { window.alert("Failed: " + e); close.disabled = false; });
-        });
-        links.append(chat, close);
-        card.append(title, meta, links);
-        directList.appendChild(card);
-      });
-      if (!directList.children.length) {
-        var note = document.createElement("p");
-        note.className = "note";
-        note.textContent = "No Direct sessions.";
-        directList.appendChild(note);
-      }
-    }).catch(function (e) { directList.textContent = "Could not load Direct sessions: " + e; });
-  }
-  loadDirect();
   // The auto-refresh would wipe a half-filled form or a filtered list, so it pauses while either is open.
   function maybeReload() { if (!document.hidden && !box.open && !past.open) location.reload(); }
   setInterval(maybeReload, 15000);
@@ -424,18 +371,46 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   // forever if the interval itself was suspended. Reloading right when the
   // tab regains visibility picks that up immediately.
   document.addEventListener("visibilitychange", maybeReload);
+  // One handler for every card button, Collab and Direct alike. `done` runs on 202.
+  var cardActions = {
+    stop: {
+      method: "DELETE",
+      url: function (id) { return "/api/sessions/" + id; },
+      prompt: function () { return "Close this omp session? This ends it for everyone."; }
+    },
+    resume: {
+      method: "POST",
+      url: function (id) { return "/api/sessions/" + id + "/resume"; },
+      prompt: function () { return "Resume this omp session? It restarts the process (a brief drop, then a fresh session)."; }
+    },
+    "to-direct": {
+      method: "POST",
+      url: function (id) { return "/api/sessions/" + id + "/direct"; },
+      prompt: function () { return "Switch this session to Direct? The process restarts under the deck's own web chat and Collab guests are disconnected."; },
+      done: function (r) { return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); }); }
+    },
+    "to-collab": {
+      method: "POST",
+      url: function (id) { return "/api/direct/" + id + "/collab"; },
+      prompt: function () { return "Switch this session to Collab? Direct chat closes and the session restarts as a regular omp process."; },
+      done: function () { setTimeout(function () { location.reload(); }, 3000); }
+    },
+    "direct-close": {
+      method: "DELETE",
+      url: function (id) { return "/api/direct/" + id; },
+      prompt: function (btn) { return btn.dataset.alive === "true" ? "End this Direct omp session?" : null; }
+    }
+  };
   document.addEventListener("click", function (ev) {
-    var btn = ev.target.closest("button.stop, button.resume");
-    if (!btn) return;
-    var isResume = btn.classList.contains("resume");
-    var prompt = isResume
-      ? "Resume this omp session? It restarts the process (a brief drop, then a fresh session)."
-      : "Close this omp session? This ends it for everyone.";
-    if (!window.confirm(prompt)) return;
+    var btn = ev.target.closest("button.stop, button.resume, button.to-direct, button.to-collab, button.direct-close");
+    if (!btn || btn.disabled) return;
+    var action = cardActions[Object.keys(cardActions).filter(function (k) { return btn.classList.contains(k); })[0]];
+    var prompt = action.prompt(btn);
+    if (prompt && !window.confirm(prompt)) return;
     btn.disabled = true;
-    var url = "/api/sessions/" + btn.dataset.id + (isResume ? "/resume" : "");
-    fetch(url, { method: isResume ? "POST" : "DELETE" }).then(function (r) {
-      if (r.status === 202) { location.reload(); return; }
+    fetch(action.url(btn.dataset.id), { method: action.method }).then(function (r) {
+      if (r.status === 202) { return action.done ? action.done(r) : location.reload(); }
+      if (r.ok) { location.reload(); return; }
       return r.text().then(function (t) { window.alert("failed (" + r.status + "): " + t); btn.disabled = false; });
     }).catch(function (e) { window.alert("failed: " + e); btn.disabled = false; });
   });

@@ -9,6 +9,8 @@ so you can use omp from your phone directly or through its collab relay.
 One card per session: name (hover/long-press for the full working directory),
 model, a busy / input-required / idle badge, participants and how long ago it
 started, with **view** and **control** links that open the `my.omp.sh` room.
+Sessions the deck runs itself (Direct) sit in the same grid with **chat**
+instead; every card can switch to the other connection.
 
 ## Install
 
@@ -124,11 +126,19 @@ slash commands supported by omp's RPC interface. Attach images from a file or
 paste them into the composer. Model vision support and image processing are
 handled by omp.
 
-Direct sessions keep running when you leave or refresh the browser. Reopen
-them from **Direct sessions**. Closing a Direct session or stopping/restarting
+Direct sessions keep running when you leave or refresh the browser. They are
+listed in the same grid as Collab sessions, each card with **chat**,
+**collab** and **close**. Closing a Direct session or stopping/restarting
 omp-deck ends its RPC process; the saved conversation can be resumed through
 the repository or **Past sessions** picker. Existing Collab sessions remain
 independent of the Direct session manager.
+
+A session can change connection without losing its conversation: **direct** on
+a Collab card restarts that process under the deck's own web chat, and
+**collab** on a Direct card hands it back to a regular omp process. The
+process restarts either way (omp cannot attach a relay to a running RPC child),
+so the button is disabled while the session is busy and enabled again once it
+is idle.
 
 Both lists come from an optional config file, `<config dir>/omp-deck/config.toml`
 (`%APPDATA%\omp-deck\config.toml` on Windows, `~/.config/omp-deck/config.toml`
@@ -168,8 +178,14 @@ Direct uses `POST /api/direct` with the same path, remote and model choices,
 or `{"resume":"<sessionId>"}` to resume a saved conversation in its recorded
 directory (include `path` when resuming from a specific checkout). A
 successful launch returns `202` and `{"id":"..."}` for `/direct/<id>`.
-`GET /api/direct` lists the managed sessions; closing a session
-uses `DELETE /api/direct/<id>`. Initial startup errors appear in the chat.
+Closing a session uses `DELETE /api/direct/<id>`. Initial startup errors
+appear in the chat.
+
+Switching connection keeps the omp session: `POST /api/sessions/<instanceId>/direct`
+stops a Collab process and reopens its session as a Direct child (`202` and
+`{"id":"..."}`), and `POST /api/direct/<id>/collab` closes a Direct child and
+reopens its session as a Collab process. Both are refused with `409` while a
+turn, compaction, retry or unanswered dialog is in flight.
 
 Every card also has a **close** button. It calls
 `DELETE /api/sessions/<instanceId>`, which looks the id up in the same

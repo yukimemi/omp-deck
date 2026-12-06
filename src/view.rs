@@ -1,5 +1,6 @@
 //! Pure presentation: relative time, HTML escaping, page and table rendering.
 
+use crate::direct::SessionInfo;
 use crate::model::Host;
 use std::fmt::Write as _;
 
@@ -135,11 +136,25 @@ fn render_card(host: &Host, now_ms: i64) -> String {
     } else {
         String::new()
     };
+    // Switching to Direct restarts the process too, so it needs the same pid and
+    // session id, and it must not interrupt a turn: only an idle session offers it.
+    let direct = if host.pid.is_some() && !host.session_id.is_empty() {
+        let blocked = if status == Status::Idle {
+            ""
+        } else {
+            " disabled title=\"Busy: wait until the session is idle\""
+        };
+        format!(
+            "<button type=\"button\" class=\"to-direct\" data-id=\"{id}\"{blocked}>direct</button>"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<article class=\"card {class}\">\n\
          <header><h2 title=\"{cwd}\">{name}</h2><span class=\"badge {class}\">{label}</span></header>\n\
          <p class=\"meta\">{meta}</p>\n\
-         <p class=\"links\">{view}{control}{resume}<button type=\"button\" class=\"stop\" \
+         <p class=\"links\">{view}{control}{resume}{direct}<button type=\"button\" class=\"stop\" \
          data-id=\"{id}\">close</button></p>\n\
          </article>\n",
         class = status.class(),
@@ -152,13 +167,92 @@ fn render_card(host: &Host, now_ms: i64) -> String {
     )
 }
 
+/// Last two path components, the way a repository is usually named.
+fn short_path(path: &str) -> String {
+    let parts: Vec<&str> = path
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let start = parts.len().saturating_sub(2);
+    if parts.is_empty() {
+        path.to_string()
+    } else {
+        parts[start..].join("/")
+    }
+}
+
+/// A Direct child. Same layout as a Collab card, so the two read as one list:
+/// `chat` opens the page, `collab` hands the omp session to a Collab process.
+fn render_direct_card(session: &SessionInfo) -> String {
+    let (class, label) = if !session.alive {
+        ("idle", "ended")
+    } else if !session.ready {
+        ("busy", "starting")
+    } else if session.busy {
+        ("busy", "busy")
+    } else {
+        ("idle", "idle")
+    };
+    let id = encode_segment(&session.id);
+    let title = session.name.as_deref().map_or("", browser_title);
+    let name = if title.is_empty() {
+        short_path(&session.path)
+    } else {
+        title.to_string()
+    };
+    let mut meta = vec![escape_html(
+        session.model.as_deref().unwrap_or("omp default"),
+    )];
+    meta.push("direct".to_string());
+    if let Some(error) = &session.error {
+        meta.push(escape_html(error));
+    }
+    let switch_blocker = if !session.alive || !session.ready {
+        Some("Session is not running")
+    } else if session.busy {
+        Some("Busy: wait until the session is idle")
+    } else if session.session_id.is_none() {
+        Some("The omp session id is not known yet")
+    } else {
+        None
+    };
+    let collab = match switch_blocker {
+        None => {
+            format!("<button type=\"button\" class=\"to-collab\" data-id=\"{id}\">collab</button>")
+        }
+        Some(why) => format!(
+            "<button type=\"button\" class=\"to-collab\" data-id=\"{id}\" disabled \
+             title=\"{why}\">collab</button>"
+        ),
+    };
+    let chat = if session.alive {
+        format!("<a class=\"control\" href=\"/direct/{id}\">chat</a>")
+    } else {
+        String::new()
+    };
+    format!(
+        "<article class=\"card {class}\">\n\
+         <header><h2 title=\"{path}\">{name}</h2><span class=\"badge {class}\">{label}</span></header>\n\
+         <p class=\"meta\">{meta}</p>\n\
+         <p class=\"links\">{chat}{collab}<button type=\"button\" class=\"direct-close\" \
+         data-id=\"{id}\" data-alive=\"{alive}\">{close}</button></p>\n\
+         </article>\n",
+        path = escape_html(&session.path),
+        name = escape_html(&name),
+        meta = meta.join(" &middot; "),
+        alive = session.alive,
+        close = if session.alive { "close" } else { "dismiss" },
+    )
+}
+
 fn wrap(body: &str) -> String {
     PAGE.replace(BODY_MARKER, body)
 }
 
-/// The dashboard page for a successfully fetched host list.
-pub fn render_page(hosts: &[Host], now_ms: i64) -> String {
-    if hosts.is_empty() {
+/// The dashboard page: every session the deck can act on, whichever way it is
+/// connected. Direct children first, then the Collab hosts `omp` lists.
+pub fn render_page(hosts: &[Host], directs: &[SessionInfo], now_ms: i64) -> String {
+    if hosts.is_empty() && directs.is_empty() {
         return wrap(
             "<div class=\"note\"><p><strong>no live omp sessions</strong></p>\n\
              <p>Start an interactive <code>omp</code>. To have sessions show up here without \
@@ -166,6 +260,9 @@ pub fn render_page(hosts: &[Host], now_ms: i64) -> String {
         );
     }
     let mut body = String::from("<main class=\"grid\">\n");
+    for session in directs {
+        body.push_str(&render_direct_card(session));
+    }
     for host in hosts {
         body.push_str(&render_card(host, now_ms));
     }
@@ -174,11 +271,19 @@ pub fn render_page(hosts: &[Host], now_ms: i64) -> String {
 }
 
 /// The dashboard page when the host list could not be fetched.
-pub fn render_error(message: &str) -> String {
-    wrap(&format!(
+pub fn render_error(message: &str, directs: &[SessionInfo]) -> String {
+    let mut body = format!(
         "<div class=\"error\"><strong>could not list omp sessions</strong>\n<pre>{}</pre></div>\n",
         escape_html(message)
-    ))
+    );
+    if !directs.is_empty() {
+        body.push_str("<main class=\"grid\">\n");
+        for session in directs {
+            body.push_str(&render_direct_card(session));
+        }
+        body.push_str("</main>\n");
+    }
+    wrap(&body)
 }
 
 /// Plain-text table for `omp-deck list`.
@@ -347,7 +452,7 @@ mod tests {
 
     #[test]
     fn page_escapes_attacker_influenceable_strings() {
-        let html = render_page(&parse_hosts(FIXTURE).unwrap(), NOW);
+        let html = render_page(&parse_hosts(FIXTURE).unwrap(), &[], NOW);
         assert!(!html.contains("<script>alert(1)"));
         assert!(!html.contains("<b>evil"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
@@ -356,7 +461,7 @@ mod tests {
 
     #[test]
     fn page_has_a_card_per_host_with_safe_links() {
-        let html = render_page(&parse_hosts(FIXTURE).unwrap(), NOW);
+        let html = render_page(&parse_hosts(FIXTURE).unwrap(), &[], NOW);
         assert_eq!(html.matches("<article").count(), 2);
         assert!(html.contains("href=\"/go/inst-aaa/view\""));
         assert!(html.contains("href=\"/go/inst-aaa/control\""));
@@ -370,7 +475,7 @@ mod tests {
     #[test]
     fn card_has_a_resume_button_only_with_a_pid_and_session_id() {
         let hosts = parse_hosts(FIXTURE).unwrap();
-        let html = render_page(&hosts, NOW);
+        let html = render_page(&hosts, &[], NOW);
         assert_eq!(html.matches("class=\"resume\"").count(), 2);
         assert!(html.contains("class=\"resume\" data-id=\"inst-aaa\""));
         assert!(html.contains("class=\"resume\" data-id=\"inst-bbb\""));
@@ -378,7 +483,7 @@ mod tests {
         let mut no_pid = hosts.clone();
         no_pid[0].pid = None;
         assert_eq!(
-            render_page(&no_pid, NOW)
+            render_page(&no_pid, &[], NOW)
                 .matches("class=\"resume\"")
                 .count(),
             1
@@ -387,7 +492,7 @@ mod tests {
         let mut no_session = hosts;
         no_session[0].session_id = String::new();
         assert_eq!(
-            render_page(&no_session, NOW)
+            render_page(&no_session, &[], NOW)
                 .matches("class=\"resume\"")
                 .count(),
             1
@@ -396,7 +501,7 @@ mod tests {
 
     #[test]
     fn card_shows_cwd_as_a_title_tooltip_not_a_visible_line() {
-        let html = render_page(&parse_hosts(FIXTURE).unwrap(), NOW);
+        let html = render_page(&parse_hosts(FIXTURE).unwrap(), &[], NOW);
         assert!(
             html.contains(
                 "<h2 title=\"C:\\Users\\yukimemi\\src\\github.com\\yukimemi\\omp-deck\">"
@@ -409,7 +514,7 @@ mod tests {
     // this only pins that the filter markup and its guards are shipped.
     #[test]
     fn page_has_repo_filter_without_autofocus_and_with_enter_guard() {
-        let html = render_page(&[], NOW);
+        let html = render_page(&[], &[], NOW);
         assert!(html.contains("id=\"ns-filter\""));
         assert!(html.contains("type=\"search\""));
         assert!(!html.contains("autofocus"));
@@ -420,7 +525,7 @@ mod tests {
 
     #[test]
     fn empty_state_is_not_an_error() {
-        let html = render_page(&[], NOW);
+        let html = render_page(&[], &[], NOW);
         assert!(html.contains("no live omp sessions"));
         assert!(html.contains("omp config set collab.autoStart control"));
         assert!(!html.contains("class=\"error\""));
@@ -428,9 +533,18 @@ mod tests {
 
     #[test]
     fn error_page_escapes_message() {
-        let html = render_error("spawn <omp> failed");
+        let html = render_error("spawn <omp> failed", &[]);
         assert!(html.contains("class=\"error\""));
         assert!(html.contains("spawn &lt;omp&gt; failed"));
+        assert!(!html.contains("no live omp sessions"));
+    }
+
+    #[test]
+    fn error_page_keeps_direct_session_controls() {
+        let html = render_error("list failed", &[direct("d-1")]);
+        assert!(html.contains("list failed"));
+        assert!(html.contains("href=\"/direct/d-1\""));
+        assert!(html.contains("class=\"direct-close\" data-id=\"d-1\""));
         assert!(!html.contains("no live omp sessions"));
     }
 
@@ -451,5 +565,116 @@ mod tests {
         assert!(table.lines().next().unwrap().starts_with("NAME"));
         assert!(table.contains("omp-deck"));
         assert_eq!(render_table(&[], NOW), "no live omp sessions\n");
+    }
+
+    fn direct(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            path: "C:\\src\\yukimemi\\omp-deck".into(),
+            name: None,
+            session_id: Some("sess-9".into()),
+            model: Some("openai/gpt-y".into()),
+            alive: true,
+            ready: true,
+            busy: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn collab_card_offers_direct_only_while_idle() {
+        let hosts = parse_hosts(FIXTURE).unwrap();
+        let html = render_page(&hosts, &[], NOW);
+        // Both fixture hosts are busy or waiting for input.
+        assert_eq!(html.matches("class=\"to-direct\"").count(), 2);
+        assert_eq!(
+            html.matches("Busy: wait until the session is idle").count(),
+            2
+        );
+        assert_eq!(html.matches("direct</button>").count(), 2);
+
+        let mut idle = hosts.clone();
+        for host in &mut idle {
+            host.busy = false;
+            host.input_required = false;
+        }
+        let html = render_page(&idle, &[], NOW);
+        assert!(html.contains("class=\"to-direct\" data-id=\"inst-aaa\">direct"));
+        assert!(!html.contains("Busy: wait"));
+
+        idle[0].pid = None;
+        assert_eq!(
+            render_page(&idle, &[], NOW)
+                .matches("class=\"to-direct\"")
+                .count(),
+            1,
+            "no pid, nothing to stop"
+        );
+    }
+
+    #[test]
+    fn direct_and_collab_sessions_share_one_grid_direct_first() {
+        let hosts = parse_hosts(FIXTURE).unwrap();
+        let html = render_page(&hosts, &[direct("d-1")], NOW);
+        assert_eq!(html.matches("<main class=\"grid\">").count(), 1);
+        assert_eq!(html.matches("<article").count(), 3);
+        assert!(html.find("/direct/d-1").unwrap() < html.find("/go/inst-aaa/view").unwrap());
+        assert!(!html.contains("no live omp sessions"));
+        assert!(!html.contains("id=\"direct-list\""));
+    }
+
+    #[test]
+    fn only_direct_sessions_still_render_a_grid() {
+        let html = render_page(&[], &[direct("d-1")], NOW);
+        assert!(html.contains("<article"));
+        assert!(!html.contains("no live omp sessions"));
+    }
+
+    #[test]
+    fn direct_card_names_the_session_and_offers_the_collab_switch_when_idle() {
+        let mut named = direct("d-1");
+        named.name = Some("Fix the <b>thing</b>".into());
+        let html = render_page(&[], &[named], NOW);
+        assert!(html.contains("Fix the &lt;b&gt;thing&lt;/b&gt;"));
+        assert!(!html.contains("<b>thing"));
+        assert!(html.contains("href=\"/direct/d-1\""));
+        assert!(html.contains("class=\"to-collab\" data-id=\"d-1\">collab"));
+        assert!(html.contains("class=\"badge idle\">idle"));
+        assert!(html.contains("openai/gpt-y"));
+
+        let unnamed = render_page(&[], &[direct("d-1")], NOW);
+        assert!(unnamed.contains(">yukimemi/omp-deck</h2>"));
+    }
+
+    #[test]
+    fn direct_card_refuses_the_collab_switch_when_it_could_not_work() {
+        let mut busy = direct("d-1");
+        busy.busy = true;
+        let html = render_page(&[], &[busy], NOW);
+        assert!(html.contains("class=\"badge busy\">busy"));
+        assert!(html.contains("class=\"to-collab\" data-id=\"d-1\" disabled title=\"Busy"));
+
+        let mut unknown = direct("d-1");
+        unknown.session_id = None;
+        let html = render_page(&[], &[unknown], NOW);
+        assert!(html.contains("disabled title=\"The omp session id is not known yet"));
+
+        let mut starting = direct("d-1");
+        starting.ready = false;
+        let html = render_page(&[], &[starting], NOW);
+        assert!(html.contains("class=\"badge busy\">starting"));
+        assert!(html.contains("disabled title=\"Session is not running"));
+    }
+
+    #[test]
+    fn an_ended_direct_session_can_only_be_dismissed() {
+        let mut ended = direct("d-1");
+        ended.alive = false;
+        ended.error = Some("omp exited <1>".into());
+        let html = render_page(&[], &[ended], NOW);
+        assert!(html.contains("class=\"badge idle\">ended"));
+        assert!(!html.contains("href=\"/direct/d-1\""));
+        assert!(html.contains("data-alive=\"false\">dismiss"));
+        assert!(html.contains("omp exited &lt;1&gt;"));
     }
 }
