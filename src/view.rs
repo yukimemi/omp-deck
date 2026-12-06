@@ -271,11 +271,19 @@ pub fn render_page(hosts: &[Host], directs: &[SessionInfo], now_ms: i64) -> Stri
 }
 
 /// The dashboard page when the host list could not be fetched.
-pub fn render_error(message: &str) -> String {
-    wrap(&format!(
+pub fn render_error(message: &str, directs: &[SessionInfo]) -> String {
+    let mut body = format!(
         "<div class=\"error\"><strong>could not list omp sessions</strong>\n<pre>{}</pre></div>\n",
         escape_html(message)
-    ))
+    );
+    if !directs.is_empty() {
+        body.push_str("<main class=\"grid\">\n");
+        for session in directs {
+            body.push_str(&render_direct_card(session));
+        }
+        body.push_str("</main>\n");
+    }
+    wrap(&body)
 }
 
 /// Plain-text table for `omp-deck list`.
@@ -525,9 +533,18 @@ mod tests {
 
     #[test]
     fn error_page_escapes_message() {
-        let html = render_error("spawn <omp> failed");
+        let html = render_error("spawn <omp> failed", &[]);
         assert!(html.contains("class=\"error\""));
         assert!(html.contains("spawn &lt;omp&gt; failed"));
+        assert!(!html.contains("no live omp sessions"));
+    }
+
+    #[test]
+    fn error_page_keeps_direct_session_controls() {
+        let html = render_error("list failed", &[direct("d-1")]);
+        assert!(html.contains("list failed"));
+        assert!(html.contains("href=\"/direct/d-1\""));
+        assert!(html.contains("class=\"direct-close\" data-id=\"d-1\""));
         assert!(!html.contains("no live omp sessions"));
     }
 

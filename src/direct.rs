@@ -153,11 +153,54 @@ struct SessionState {
     /// Set once the session is being handed to a collab process; refuses
     /// further commands so nothing starts between the idle check and close.
     switching: bool,
+    pending_commands: Vec<PendingCommand>,
+    dialog_writes: usize,
 }
 
 impl SessionState {
     fn busy(&self) -> bool {
-        self.activity.busy() || !self.replay.pending.is_empty()
+        self.activity.busy()
+            || !self.replay.pending.is_empty()
+            || !self.pending_commands.is_empty()
+            || self.dialog_writes != 0
+    }
+}
+
+struct PendingCommand {
+    kind: String,
+    id: Option<String>,
+    acknowledged: bool,
+    prompt_finished: bool,
+}
+
+impl SessionState {
+    fn response(&mut self, response: &Response, agent_invoked: Option<bool>) {
+        if let Some(index) = self.pending_commands.iter().position(|pending| {
+            !pending.acknowledged && pending.kind == response.command && pending.id == response.id
+        }) {
+            let pending = &mut self.pending_commands[index];
+            if pending.kind == "prompt"
+                && response.success
+                && agent_invoked != Some(false)
+                && !pending.prompt_finished
+            {
+                pending.acknowledged = true;
+            } else {
+                self.pending_commands.remove(index);
+            }
+        }
+    }
+
+    fn prompt_result(&mut self, id: Option<&str>) {
+        if let Some(index) = self.pending_commands.iter().position(|pending| {
+            pending.kind == "prompt" && pending.id.as_deref() == id && !pending.prompt_finished
+        }) {
+            if self.pending_commands[index].acknowledged {
+                self.pending_commands.remove(index);
+            } else {
+                self.pending_commands[index].prompt_finished = true;
+            }
+        }
     }
 }
 
@@ -202,6 +245,13 @@ impl DirectSessions {
             error: None,
             activity: Activity::default(),
             switching: false,
+            pending_commands: vec![PendingCommand {
+                kind: "get_state".into(),
+                id: Some("deck-state".into()),
+                acknowledged: false,
+                prompt_finished: false,
+            }],
+            dialog_writes: 0,
         }));
         let session = Arc::new(Session {
             path,
@@ -304,7 +354,7 @@ impl DirectSessions {
         })
     }
 
-    pub async fn send(&self, id: &str, command: Value) -> Result<(), DirectError> {
+    pub async fn send(&self, id: &str, mut command: Value) -> Result<(), DirectError> {
         let session = self
             .sessions
             .lock()
@@ -313,20 +363,15 @@ impl DirectSessions {
             .cloned()
             .ok_or(DirectError::NotFound)?;
         validate_command(&command)?;
-        {
-            let state = session.state.lock().unwrap();
-            if !state.alive || *session.close.borrow() || state.switching {
-                return Err(DirectError::Unavailable(
-                    state
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "RPC child is no longer running".into()),
-                ));
-            }
-            if !state.ready {
-                return Err(DirectError::Unavailable("RPC child is not ready".into()));
-            }
+        // prompt_result is correlated by id, including for callers that omit one.
+        if command["type"] == "prompt" && command.get("id").is_none() {
+            command["id"] = json!(format!(
+                "deck-prompt-{}-{}",
+                *ID_PREFIX,
+                NEXT_ID.fetch_add(1, Ordering::Relaxed)
+            ));
         }
+        let kind = command["type"].as_str().expect("validated command");
         let dialog_response = if command["type"] == "extension_ui_response" {
             command["id"].as_str().map(str::to_owned)
         } else {
@@ -336,6 +381,31 @@ impl DirectSessions {
         let budget = Arc::clone(&session.command_budget)
             .try_acquire_many_owned(bytes.len() as u32)
             .map_err(|_| DirectError::Unavailable("RPC command queue is full".into()))?;
+        let mut state = session.state.lock().unwrap();
+        if !state.alive || *session.close.borrow() || state.switching {
+            return Err(DirectError::Unavailable(
+                state
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "RPC child is no longer running".into()),
+            ));
+        }
+        if !state.ready {
+            return Err(DirectError::Unavailable("RPC child is not ready".into()));
+        }
+        if dialog_response.is_none() && state.pending_commands.len() >= MAX_COMMANDS {
+            return Err(DirectError::Unavailable("RPC command queue is full".into()));
+        }
+        if dialog_response.is_none()
+            && state.pending_commands.iter().any(|pending| {
+                pending.kind == kind && pending.id.as_deref() == command["id"].as_str()
+            })
+        {
+            return Err(DirectError::Invalid(
+                "RPC command id is already pending".into(),
+            ));
+        }
+        let is_dialog = dialog_response.is_some();
         session
             .commands
             .try_send(QueuedCommand {
@@ -350,7 +420,18 @@ impl DirectSessions {
                 mpsc::error::TrySendError::Closed(_) => {
                     DirectError::Unavailable("RPC child is no longer accepting commands".into())
                 }
-            })
+            })?;
+        if is_dialog {
+            state.dialog_writes += 1;
+        } else {
+            state.pending_commands.push(PendingCommand {
+                kind: kind.to_owned(),
+                id: command["id"].as_str().map(str::to_owned),
+                acknowledged: false,
+                prompt_finished: false,
+            });
+        }
+        Ok(())
     }
 
     pub async fn close(&self, id: &str) -> Result<(), DirectError> {
@@ -836,6 +917,7 @@ struct Notice {
 struct Response {
     command: String,
     success: bool,
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1012,6 +1094,7 @@ async fn read_stdout(
         let mut model = None;
         let mut update = None;
         let mut track = tracks_frame(&kind);
+        let mut received_response = None;
         match kind.as_str() {
             "message_update" => {
                 update = decode_metadata::<MessageUpdate>(&frame)
@@ -1043,7 +1126,8 @@ async fn read_stdout(
                     decoder.allow_chunks = response.success;
                     negotiating = false;
                 }
-                track = response.success && tracks_response(&response.command);
+                track = response.success
+                    && (tracks_response(&response.command) || response.command == "prompt");
                 if response.success {
                     let updated = match response.command.as_str() {
                         "get_state" => decode_metadata::<Data<StateModel>>(&frame)?
@@ -1054,6 +1138,7 @@ async fn read_stdout(
                     };
                     model = updated.map(|model| format!("{}/{}", model.provider, model.id));
                 }
+                received_response = Some(response);
             }
             "extension_ui_request" => {
                 let dialog: Dialog = decode_metadata(&frame)?;
@@ -1089,8 +1174,17 @@ async fn read_stdout(
                 state.replay.resolve_dialog(&id);
             }
             state.replay.push(frame, dialog_id, update)?;
+            let agent_invoked = tracked
+                .as_ref()
+                .and_then(|value| flag(&value["data"], "agentInvoked"));
             if let Some(tracked) = tracked {
                 state.activity.apply(&tracked);
+                if kind == "prompt_result" {
+                    state.prompt_result(tracked["id"].as_str());
+                }
+            }
+            if let Some(response) = received_response {
+                state.response(&response, agent_invoked);
             }
             if let Some(error) = startup_error {
                 state.error = Some(error);
@@ -1168,6 +1262,7 @@ async fn write_stdin(
                 if state.replay.resolve_dialog(&id) {
                     state.replay.push(cancel, None, None)?;
                 }
+                state.dialog_writes -= 1;
             }
         }
     }
@@ -1253,6 +1348,8 @@ async fn supervise(
     {
         let mut state = state.lock().unwrap();
         state.alive = false;
+        state.pending_commands.clear();
+        state.dialog_writes = 0;
         state.replay.pending.clear();
         state.replay.pending_bytes = 0;
         if state.error.is_none() {
@@ -1725,10 +1822,15 @@ mod tests {
         assert_eq!(activity.session_id, None);
     }
 
-    fn idle_session(sessions: &DirectSessions, id: &str, session_id: Option<&str>, busy: bool) {
+    fn idle_session(
+        sessions: &DirectSessions,
+        id: &str,
+        session_id: Option<&str>,
+        busy: bool,
+    ) -> mpsc::Receiver<QueuedCommand> {
         let (close, _) = watch::channel(false);
         let (_, finished) = watch::channel(None);
-        let (commands, _) = mpsc::channel(1);
+        let (commands, receiver) = mpsc::channel(1);
         let mut state = SessionState {
             replay: Replay::new(MAX_REPLAY_BYTES, MAX_REPLAY_FRAMES),
             model: None,
@@ -1737,6 +1839,8 @@ mod tests {
             error: None,
             activity: Activity::default(),
             switching: false,
+            pending_commands: Vec::new(),
+            dialog_writes: 0,
         };
         state.activity.session_id = session_id.map(str::to_owned);
         state.activity.streaming = busy;
@@ -1751,13 +1855,73 @@ mod tests {
                 finished,
             }),
         );
+        receiver
+    }
+
+    #[tokio::test]
+    async fn accepted_commands_block_switch_until_rpc_completion() {
+        for (kind, success, agent_invoked) in [
+            ("prompt", true, Some(true)),
+            ("prompt", true, Some(false)),
+            ("prompt", false, None),
+            ("compact", true, None),
+        ] {
+            let sessions = DirectSessions::default();
+            let mut receiver = idle_session(&sessions, "idle", Some("s1"), false);
+            let command = if kind == "prompt" {
+                json!({"type":kind,"id":"request","message":"hello"})
+            } else {
+                json!({"type":kind,"id":"request"})
+            };
+            sessions.send("idle", command).await.unwrap();
+            assert!(sessions.list()[0].busy);
+            assert!(matches!(
+                sessions.prepare_switch("idle"),
+                Err(DirectError::Busy(_))
+            ));
+            drop(receiver.try_recv().unwrap());
+            assert!(matches!(
+                sessions.prepare_switch("idle"),
+                Err(DirectError::Busy(_))
+            ));
+            let session = sessions.sessions.lock().unwrap()["idle"].clone();
+            {
+                let mut state = session.state.lock().unwrap();
+                state.response(
+                    &Response {
+                        command: kind.into(),
+                        success,
+                        id: Some("other".into()),
+                    },
+                    agent_invoked,
+                );
+                assert!(state.busy());
+                state.response(
+                    &Response {
+                        command: kind.into(),
+                        success,
+                        id: Some("request".into()),
+                    },
+                    agent_invoked,
+                );
+            }
+            if agent_invoked == Some(true) {
+                assert!(matches!(
+                    sessions.prepare_switch("idle"),
+                    Err(DirectError::Busy(_))
+                ));
+                session.state.lock().unwrap().prompt_result(Some("request"));
+            }
+            assert!(!sessions.list()[0].busy);
+            assert!(sessions.prepare_switch("idle").is_ok());
+        }
     }
 
     #[tokio::test]
     async fn prepare_switch_refuses_busy_and_unidentified_sessions() {
         let sessions = DirectSessions::default();
-        idle_session(&sessions, "busy", Some("s1"), true);
-        idle_session(&sessions, "unknown", None, false);
+        let _busy = idle_session(&sessions, "busy", Some("s1"), true);
+        let _unknown = idle_session(&sessions, "unknown", None, false);
         assert!(matches!(
             sessions.prepare_switch("busy"),
             Err(DirectError::Busy(_))
@@ -1778,7 +1942,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_being_switched_takes_no_more_commands() {
         let sessions = DirectSessions::default();
-        idle_session(&sessions, "idle", Some("s1"), false);
+        let _receiver = idle_session(&sessions, "idle", Some("s1"), false);
         let target = sessions.prepare_switch("idle").unwrap();
         assert_eq!(target.path, "/work");
         assert_eq!(target.session_id, "s1");

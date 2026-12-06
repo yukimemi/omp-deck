@@ -786,7 +786,7 @@ async fn index(State(state): State<AppState>) -> Response {
         .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
-            Html(view::render_error(&e.to_string())),
+            Html(view::render_error(&e.to_string(), &state.direct.list())),
         )
             .into_response(),
     }
