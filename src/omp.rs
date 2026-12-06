@@ -68,6 +68,13 @@ pub trait Omp: Send + Sync {
     /// existing process for that session; callers that want to replace a
     /// live one call `stop` first.
     async fn resume(&self, cwd: &Path, session_id: &str) -> Result<(), OmpError>;
+    /// Start a session with the native JSONL RPC UI over piped stdio.
+    fn spawn_direct(
+        &self,
+        cwd: &Path,
+        model: Option<&str>,
+        resume: Option<&str>,
+    ) -> Result<tokio::process::Child, OmpError>;
 }
 
 /// How long `start` watches the launcher for an immediate failure.
@@ -277,6 +284,34 @@ impl Omp for RealOmp {
         tokio::task::spawn_blocking(move || spawn_detached(host.as_deref(), &exe, &args))
             .await
             .map_err(|e| OmpError::Spawn(e.to_string()))?
+    }
+
+    fn spawn_direct(
+        &self,
+        cwd: &Path,
+        model: Option<&str>,
+        resume: Option<&str>,
+    ) -> Result<tokio::process::Child, OmpError> {
+        use std::process::Stdio;
+
+        let exe = self.resolve()?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--cwd")
+            .arg(cwd)
+            .args(["--mode", "rpc-ui"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(model) = model {
+            cmd.arg(format!("--model={model}"));
+        }
+        if let Some(id) = resume {
+            cmd.arg(format!("--resume={id}"));
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        cmd.spawn().map_err(|e| OmpError::Spawn(e.to_string()))
     }
 }
 

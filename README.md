@@ -2,9 +2,9 @@
 
 # omp-deck
 
-A small CLI that serves a web dashboard of the live
-[`omp`](https://github.com/can1357/oh-my-pi) collab sessions on this machine,
-so you can open any of them from your phone.
+A small CLI that serves a web dashboard for
+[`omp`](https://github.com/can1357/oh-my-pi) sessions on this machine,
+so you can use omp from your phone directly or through its collab relay.
 
 One card per session: name (hover/long-press for the full working directory),
 model, a busy / input-required / idle badge, participants and how long ago it
@@ -101,17 +101,31 @@ omp-deck self-update [--yes] [--check]                       # update the binary
 
 ## Starting a session from the dashboard
 
-The **New session** panel lists local checkouts and starts
-`omp --cwd <checkout> [--model <model>]` for the one you pick. Filter the
-repository list by name or local path (case-insensitive substring matching).
-There is no initial prompt and no other option: send prompts from the collab room. The
-session shows up as a normal card once omp publishes it, so omp must be
-configured with `collab.autoStart control` (see above).
+The **New session** panel has two connection modes. Filter the repository list
+by name or local path (case-insensitive substring matching).
 
-**The model is chosen at launch because it cannot be changed later.** omp's
-collab guest permission model makes `/model`, `/compact`, `/resume`, `/branch`
-and friends host-only, even for a full-control link, so from the phone the
-launch is the only place to pick it.
+- **Collab** (default): starts `omp --cwd <checkout> [--model <model>]`.
+  Send prompts from the `my.omp.sh` room; it works even when the client cannot
+  reach the dashboard over Tailscale. The session appears as a normal card
+  once omp publishes it (`collab.autoStart control`).
+  Collab guests cannot use host-only commands such as `/model`, `/compact`,
+  `/resume` or `/branch`; choose the model at launch.
+- **Direct**: starts a real `omp --mode rpc-ui` process with the selected
+  working directory and model. The dashboard opens its local Web Chat;
+  no collab account or relay is needed. The client must be able to reach the
+  dashboard (e.g. via Tailscale).
+
+Direct Chat streams omp's responses, shows tool activity and accepts new
+prompts while work is running. Use `/model` (or the model picker) to change
+models, `/compact` to compact context, and native slash commands supported by
+omp's RPC interface. Attach images from a file or paste them into the composer.
+Model vision support and image processing are handled by omp.
+
+Direct sessions keep running when you leave or refresh the browser. Reopen
+them from **Direct sessions**. Closing a Direct session or stopping/restarting
+omp-deck ends its RPC process; the saved conversation can be resumed through
+the repository or **Past sessions** picker. Existing Collab sessions remain
+independent of the Direct session manager.
 
 Both lists come from an optional config file, `<config dir>/omp-deck/config.toml`
 (`%APPDATA%\omp-deck\config.toml` on Windows, `~/.config/omp-deck/config.toml`
@@ -146,6 +160,13 @@ API: `GET /api/repos` (`{repos: [{name, path, remote}], hint}`), `GET /api/model
 `POST /api/sessions` with `{"path": "...", "model": "..."}` (`model` optional).
 It answers `202` right away; an unknown path is `404`, a model that is not a
 configured candidate is `400`, and a failed launch is `502` with the error.
+
+Direct uses `POST /api/direct` with the same path, remote and model choices,
+or `{"resume":"<sessionId>"}` to resume a saved conversation in its recorded
+directory (include `path` when resuming from a specific checkout). A
+successful launch returns `202` and `{"id":"..."}` for `/direct/<id>`.
+`GET /api/direct` lists the managed sessions; closing a session
+uses `DELETE /api/direct/<id>`. Initial startup errors appear in the chat.
 
 Every card also has a **close** button. It calls
 `DELETE /api/sessions/<instanceId>`, which looks the id up in the same
@@ -185,10 +206,10 @@ the dashboard needs a reload to show it (the page does this automatically).
 The **Past sessions (all repositories)** panel lists the newest 500 sessions
 omp has saved on this machine, whichever directory they ran in — not only
 configured checkouts — with a case-insensitive filter on title and path, and a
-**Resume** button per row. Sessions held by a running omp (live lock) and
-sessions whose working directory no longer exists are left out. Resume starts
-`omp --cwd <recorded cwd> --resume=<id>` detached, like the per-repo resume in
-the New session panel.
+**Collab** and **Direct** buttons per row. Sessions held by a running omp
+(live lock) and sessions whose working directory no longer exists are left
+out. Collab starts `omp --cwd <recorded cwd> --resume=<id>` detached; Direct
+opens the saved conversation in local Web Chat.
 
 API: `GET /api/past-sessions` (`{sessions: [{sessionId, title, displayTitle,
 updatedAtMs, cwd}]}`, newest first) and `POST /api/past-sessions/resume` with
@@ -199,7 +220,7 @@ launch is `502` with the error; otherwise `202`.
 
 ### How omp is launched
 
-`omp` is an interactive TUI. Tried by hand on Windows: with `CREATE_NO_WINDOW`,
+In Collab mode, `omp` is an interactive TUI. Tried by hand on Windows: with `CREATE_NO_WINDOW`,
 `CREATE_NEW_CONSOLE` or `DETACHED_PROCESS` and null or inherited stdio, omp
 starts and then exits within seconds (status 129, as if hung up); it stays
 alive only with a real console of its own. Rust's `Command` always passes the
@@ -231,6 +252,10 @@ PTY/ConPTY dependency is needed. Trade-offs:
   backward compatible, since an old server may launch a new binary's helper
   between a self-update install and the restart.
 
+Direct mode does not need a console or PTY. It uses piped stdio and omp's
+native JSONL RPC protocol, with the dashboard keeping the process alive
+independently of any browser connection.
+
 ## Security
 
 There is **no authentication**: the tailnet is the security boundary. Control
@@ -250,6 +275,12 @@ Windows through `cmd /c start`, with the quoting described above). There is
 still no authentication: the tailnet is the boundary. The request must be
 `application/json`, so a web page on another origin cannot trigger it without
 a CORS preflight, which the server never grants.
+
+Direct Chat provides host-level access, not guest permissions: a person who
+can reach the dashboard can send prompts, operate the native session and
+view its conversation. Only expose this dashboard to trusted devices and
+users. The launch model list is still validated for new sessions; Direct's
+in-session model picker uses omp's actual configured model catalog.
 
 ## License
 
