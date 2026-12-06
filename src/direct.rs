@@ -1324,18 +1324,31 @@ mod tests {
         assert!(Decoder::new().decode(start).is_err());
     }
 
+    fn non_rpc_child(arg: &str, stderr: std::process::Stdio) -> (tempfile::TempDir, Child) {
+        // libtest is only a fixture, and the supervisor may kill it while
+        // it writes a coverage profile. Keep that profile out of the test
+        // runner's merge set; coverage of the RPC supervisor itself is intact.
+        let profiles = tempfile::tempdir().unwrap();
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg(arg)
+            .env(
+                "LLVM_PROFILE_FILE",
+                profiles.path().join("child-%p.profraw"),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        (profiles, child)
+    }
+
     #[tokio::test]
     async fn invalid_child_output_stops_session_and_close_removes_it() {
         // Rust's own test executable has a non-RPC --help output on every
         // supported OS. Exercise failure/exit/close with a real piped child.
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--help")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let (_profiles, child) = non_rpc_child("--help", std::process::Stdio::null());
         let sessions = DirectSessions::default();
         let id = sessions.start(child, "path".into(), None).unwrap();
         let events = timeout(Duration::from_secs(5), async {
@@ -1361,14 +1374,10 @@ mod tests {
 
     #[tokio::test]
     async fn startup_failure_reports_bounded_child_stderr() {
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--direct-smoke-unknown-option")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let (_profiles, child) = non_rpc_child(
+            "--direct-smoke-unknown-option",
+            std::process::Stdio::piped(),
+        );
         let sessions = DirectSessions::default();
         let id = sessions.start(child, "path".into(), None).unwrap();
         let events = timeout(Duration::from_secs(5), async {
@@ -1406,14 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn exited_session_expires_without_dismiss() {
-        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--help")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let (_profiles, child) = non_rpc_child("--help", std::process::Stdio::null());
         let sessions = DirectSessions::default();
         let id = sessions
             .start_with_retention(child, "path".into(), None, Duration::from_millis(50))
