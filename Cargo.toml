@@ -1,6 +1,6 @@
 [package]
 name = "omp-deck"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 description = "Web dashboard for local omp Direct and collab sessions"
 license = "MIT"
