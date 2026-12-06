@@ -16,13 +16,13 @@ fn main() {
     assert_eq!(hosts.len(), 2, "fixture host count");
     assert_eq!(hosts[0].display_name(), "omp-deck", "cwd leaf fallback");
 
-    let html = render_page(&hosts, 1_700_000_300_000);
+    let html = render_page(&hosts, &[], 1_700_000_300_000);
     assert_eq!(html.matches("<article").count(), 2, "one card per host");
     assert!(!html.contains("<script>alert(1)"), "sessionName is escaped");
     assert!(html.contains("&lt;script&gt;"), "escaped form is present");
 
     let empty = parse_hosts(EMPTY).expect("empty fixture parses");
-    assert!(render_page(&empty, 0).contains("no live omp sessions"));
+    assert!(render_page(&empty, &[], 0).contains("no live omp sessions"));
     assert!(render_table(&hosts, 1_700_000_300_000).contains("omp-deck"));
 
     let bind = choose_bind(None, None).expect("default bind");

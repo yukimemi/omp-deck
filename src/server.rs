@@ -82,7 +82,12 @@ pub fn router_with_updater(
         .route("/api/models", get(api_models))
         .route("/api/sessions", post(api_start))
         .route("/api/sessions/{instance_id}", delete(api_stop))
-        .route("/api/direct", get(api_direct_list).post(api_direct_start))
+        .route("/api/direct", post(api_direct_start))
+        .route("/api/direct/{id}/collab", post(api_direct_to_collab))
+        .route(
+            "/api/sessions/{instance_id}/direct",
+            post(api_session_to_direct),
+        )
         .route("/direct/{id}", get(direct_page))
         .route("/assets/direct-markdown.js", get(direct_markdown))
         .route("/api/direct/{id}", delete(api_direct_close))
@@ -345,10 +350,6 @@ async fn api_direct_start(
     }
 }
 
-async fn api_direct_list(State(state): State<AppState>) -> Response {
-    Json(json!({ "sessions": state.direct.list() })).into_response()
-}
-
 async fn direct_page(State(state): State<AppState>, Path(id): Path<String>) -> Response {
     if !state.direct.list().iter().any(|session| session.id == id) {
         return plain(StatusCode::NOT_FOUND, "no such Direct session");
@@ -394,6 +395,7 @@ fn direct_error(error: DirectError) -> Response {
         DirectError::NotFound => StatusCode::NOT_FOUND,
         DirectError::Invalid(_) => StatusCode::BAD_REQUEST,
         DirectError::Unavailable(_) => StatusCode::BAD_GATEWAY,
+        DirectError::Busy(_) => StatusCode::CONFLICT,
     };
     plain(status, &error.to_string())
 }
@@ -473,6 +475,79 @@ async fn api_resume(State(omp): State<Shared>, Path(instance_id): Path<String>) 
             Json(json!({ "error": format!("stopped, but could not restart: {e}") })),
         )
             .into_response(),
+    }
+}
+
+/// Collab -> Direct: stop the listed process, then reopen the same omp session
+/// under the deck's own RPC child. Same rule as `api_resume`: pid, cwd and
+/// session id come from what omp just reported for this instance. A turn in
+/// flight (or a pending dialog) refuses the switch rather than interrupting it.
+async fn api_session_to_direct(
+    State(state): State<AppState>,
+    Path(instance_id): Path<String>,
+) -> Response {
+    let hosts: Vec<Host> = match state.omp.list().await {
+        Ok(h) => h,
+        Err(e) => return plain(StatusCode::BAD_GATEWAY, &e.to_string()),
+    };
+    let Some(host) = hosts.iter().find(|h| h.instance_id == instance_id) else {
+        return plain(StatusCode::NOT_FOUND, "no such live omp session");
+    };
+    if host.busy || host.input_required {
+        return plain(
+            StatusCode::CONFLICT,
+            "Session is busy; wait until it is idle",
+        );
+    }
+    let target = match resume_target(host) {
+        Ok(t) => t,
+        Err(msg) => return plain(StatusCode::BAD_GATEWAY, msg),
+    };
+    if let Err(e) = state.omp.stop(target.pid).await {
+        return plain(StatusCode::BAD_GATEWAY, &e.to_string());
+    }
+    let child = match state.omp.spawn_direct(
+        std::path::Path::new(&target.cwd),
+        None,
+        Some(&target.session_id),
+    ) {
+        Ok(child) => child,
+        Err(e) => {
+            return plain(
+                StatusCode::BAD_GATEWAY,
+                &format!("stopped, but could not start Direct: {e}"),
+            );
+        }
+    };
+    match state.direct.start(child, target.cwd, None) {
+        Ok(id) => (StatusCode::ACCEPTED, Json(json!({ "id": id }))).into_response(),
+        Err(e) => plain(
+            StatusCode::BAD_GATEWAY,
+            &format!("stopped, but could not start Direct: {e}"),
+        ),
+    }
+}
+
+/// Direct -> Collab: close the RPC child once it is idle and its omp session id
+/// is known, then reopen that session as an ordinary omp process.
+async fn api_direct_to_collab(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let target = match state.direct.prepare_switch(&id) {
+        Ok(target) => target,
+        Err(e) => return direct_error(e),
+    };
+    if let Err(e) = state.direct.close(&id).await {
+        return direct_error(e);
+    }
+    match state
+        .omp
+        .resume(std::path::Path::new(&target.path), &target.session_id)
+        .await
+    {
+        Ok(()) => (StatusCode::ACCEPTED, Json(json!({ "resumed": true }))).into_response(),
+        Err(e) => plain(
+            StatusCode::BAD_GATEWAY,
+            &format!("closed Direct, but could not start Collab: {e}"),
+        ),
     }
 }
 
@@ -701,9 +776,14 @@ async fn harden(mut res: Response) -> Response {
     res
 }
 
-async fn index(State(omp): State<Shared>) -> Response {
-    match omp.list().await {
-        Ok(hosts) => Html(view::render_page(&hosts, crate::now_ms())).into_response(),
+async fn index(State(state): State<AppState>) -> Response {
+    match state.omp.list().await {
+        Ok(hosts) => Html(view::render_page(
+            &hosts,
+            &state.direct.list(),
+            crate::now_ms(),
+        ))
+        .into_response(),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Html(view::render_error(&e.to_string())),
@@ -1312,9 +1392,64 @@ mod tests {
             Request::delete("/api/direct/unknown")
                 .body(Body::empty())
                 .unwrap(),
+            Request::post("/api/direct/unknown/collab")
+                .body(Body::empty())
+                .unwrap(),
         ] {
             assert_eq!(call(app.clone(), request).await.0, StatusCode::NOT_FOUND);
         }
+    }
+
+    fn idle_hosts() -> Vec<Host> {
+        let mut hosts = parse_hosts(FIXTURE).unwrap();
+        for host in &mut hosts {
+            host.busy = false;
+            host.input_required = false;
+        }
+        hosts
+    }
+
+    #[tokio::test]
+    async fn switching_a_busy_collab_session_to_direct_changes_nothing() {
+        let omp = fixture();
+        // inst-aaa waits for input, inst-bbb is mid-turn.
+        for id in ["inst-aaa", "inst-bbb"] {
+            let (status, body) = resume_path(&omp, &format!("/api/sessions/{id}/direct")).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{id}");
+            assert!(body.contains("busy"), "{body}");
+        }
+        let (status, _) = resume_path(&omp, "/api/sessions/unknown/direct").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            omp.calls.lock().is_empty(),
+            "nothing was stopped or started"
+        );
+    }
+
+    #[tokio::test]
+    async fn switching_an_idle_collab_session_stops_it_then_opens_it_in_direct() {
+        let omp = FakeOmp::new(Ok(idle_hosts()));
+        let (status, body) = resume_path(&omp, "/api/sessions/inst-aaa/direct").await;
+        // The fake cannot launch an RPC child; what matters is the order and
+        // that a launch failure after the stop says so.
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.contains("stopped, but could not start Direct"),
+            "{body}"
+        );
+        assert_eq!(*omp.calls.lock(), vec!["stop", "direct"]);
+        assert_eq!(*omp.stops.lock(), vec![4242]);
+        assert!(omp.resumes.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn switching_a_session_that_cannot_be_resumed_never_stops_it() {
+        let mut hosts = idle_hosts();
+        hosts[0].session_id = String::new();
+        let omp = FakeOmp::new(Ok(hosts));
+        let (status, _) = resume_path(&omp, "/api/sessions/inst-aaa/direct").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(omp.calls.lock().is_empty());
     }
 
     #[tokio::test]
