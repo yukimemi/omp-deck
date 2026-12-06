@@ -115,11 +115,14 @@ by name or local path (case-insensitive substring matching).
   no collab account or relay is needed. The client must be able to reach the
   dashboard (e.g. via Tailscale).
 
-Direct Chat streams omp's responses, shows tool activity and accepts new
-prompts while work is running. Use `/model` (or the model picker) to change
-models, `/compact` to compact context, and native slash commands supported by
-omp's RPC interface. Attach images from a file or paste them into the composer.
-Model vision support and image processing are handled by omp.
+Direct Chat streams omp's responses with formatted Markdown and collapsible,
+syntax-highlighted code blocks (collapsed by default). Successful tool activity
+is grouped in a collapsed recent-history list; running and failed tools remain
+visible separately. Send new prompts while work is running. Use `/model` (or
+the model picker) to change models, `/compact` to compact context, and native
+slash commands supported by omp's RPC interface. Attach images from a file or
+paste them into the composer. Model vision support and image processing are
+handled by omp.
 
 Direct sessions keep running when you leave or refresh the browser. Reopen
 them from **Direct sessions**. Closing a Direct session or stopping/restarting
