@@ -301,7 +301,7 @@ impl Omp for RealOmp {
             .args(["--mode", "rpc-ui"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(model) = model {
             cmd.arg(format!("--model={model}"));

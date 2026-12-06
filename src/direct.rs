@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout},
+    process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
@@ -32,6 +32,7 @@ const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_RETENTION: Duration = Duration::from_secs(300);
+const STDERR_LIMIT: usize = 2048;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static ID_PREFIX: LazyLock<String> = LazyLock::new(|| {
     let timestamp = SystemTime::now()
@@ -978,6 +979,10 @@ async fn supervise(
     finished: watch::Sender<Option<Result<(), String>>>,
 ) {
     let (ready_tx, ready_rx) = oneshot::channel();
+    let stderr = child
+        .stderr
+        .take()
+        .map(|stderr| tokio::spawn(read_stderr(stderr)));
     let mut reader = tokio::spawn(read_stdout(stdout, Arc::clone(&state), ready_tx));
     let mut writer = tokio::spawn(write_stdin(stdin, commands, Arc::clone(&state), ready_rx));
     enum End {
@@ -1023,6 +1028,19 @@ async fn supervise(
             error = read_error;
         }
     }
+    let diagnostics = if let Some(mut stderr) = stderr {
+        match timeout(DRAIN_GRACE, &mut stderr).await {
+            Ok(Ok(tail)) => tail,
+            Ok(Err(_)) => String::new(),
+            Err(_) => {
+                stderr.abort();
+                let _ = stderr.await;
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     let completion = status
         .as_ref()
         .map(|_| ())
@@ -1044,8 +1062,35 @@ async fn supervise(
                 _ => None,
             });
         }
+        if !closing
+            && !state.ready
+            && !diagnostics.is_empty()
+            && let Some(error) = &mut state.error
+        {
+            error.push('\n');
+            error.push_str(&diagnostics);
+        }
     }
     finished.send_replace(Some(completion));
+}
+
+async fn read_stderr(mut stderr: ChildStderr) -> String {
+    let mut tail = Vec::new();
+    let mut chunk = [0; 1024];
+    while let Ok(n) = stderr.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        let overflow = (tail.len() + n).saturating_sub(STDERR_LIMIT);
+        tail.drain(..overflow);
+        tail.extend_from_slice(&chunk[..n]);
+    }
+    String::from_utf8_lossy(&tail)
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 async fn stop_child(child: &mut Child, kill_now: bool) -> io::Result<std::process::ExitStatus> {
@@ -1312,6 +1357,35 @@ mod tests {
         sessions.close(&id).await.unwrap();
         assert!(sessions.events(&id, 0).is_none());
         assert!(sessions.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_failure_reports_bounded_child_stderr() {
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--direct-smoke-unknown-option")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let sessions = DirectSessions::default();
+        let id = sessions.start(child, "path".into(), None).unwrap();
+        let events = timeout(Duration::from_secs(5), async {
+            loop {
+                let events = sessions.events(&id, 0).unwrap();
+                if !events.alive {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let error = events.error.unwrap();
+        assert!(error.contains("direct-smoke-unknown-option"), "{error}");
+        assert!(error.len() <= STDERR_LIMIT + 500);
+        sessions.close(&id).await.unwrap();
     }
 
     #[tokio::test]

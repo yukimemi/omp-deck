@@ -106,6 +106,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   const nonce = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   let nextId = 0, cursor = 0, alive = false, rpcReady = false, connected = false, exited = false;
   let polling = false, pollTimer, started = false, syncing = false, syncAgain = false;
+  let historyRetryAt = 0;
   let streaming = false, compacting = false, retrying = false, unsettled = false;
   let submitting = false, readingImages = false, loadingImages = true, closing = false, sessionId = '', sessionName = '', modelName = '', thinking = '';
   let queue = {steering: [], followUp: []}, images = [], commands = [];
@@ -360,7 +361,9 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     if (!alive || !rpcReady || exited) return;
     if (syncing) { syncAgain = true; return; }
     syncing = true;
-    const state = request({type: 'get_state'}, {apply: applyState, timeout: 30000}).catch(e => notice('State: ' + e.message, true));
+    let historyRestored = false;
+    const state = request({type: 'get_state'}, {apply: applyState, timeout: 30000})
+      .then(() => true, e => { notice('State: ' + e.message, true); return false; });
     try {
       if (pagedRecovery) {
         pagedRecovery = false;
@@ -368,17 +371,20 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       } else {
         await request({type: 'get_messages'}, {apply: data => replaceHistory(data?.messages), timeout: 30000});
       }
+      historyRestored = true;
       retryHistoryWhenSettled = false;
     } catch (e) {
       if (!pagedRecovery) {
-        try { await pageHistory(); retryHistoryWhenSettled = false; }
+        try { await pageHistory(); retryHistoryWhenSettled = false; historyRestored = true; }
         catch (pageError) {
           retryHistoryWhenSettled = pageError.code === 'session_busy' || pageError.code === 'stale_cursor';
           notice('History could not be fully restored: ' + pageError.message, true);
         }
       }
     } finally {
-      await state; syncing = false; updateControls();
+      const stateRestored = await state;
+      historyRetryAt = historyRestored && stateRestored ? 0 : Date.now() + 3000;
+      syncing = false; updateControls();
       if (syncAgain) { syncAgain = false; syncHistory(); }
     }
   }
@@ -469,6 +475,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     try {
       const data = await http(api + '/events?after=' + cursor);
       const recoveringRequests = data.reset ? Array.from(pending.keys()) : [];
+      const reconnected = !connected;
       connected = true; alive = !!data.alive; rpcReady = !!data.ready;
       if (data.reset) {
         notice('Replay gap — restoring current history.');
@@ -492,7 +499,10 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       }
       cursor = data.cursor;
       flushRecords(); showNextDialog();
-      if (alive && rpcReady && (!started || data.reset)) { started = true; syncHistory(); }
+      const retryHistory = historyRetryAt && Date.now() >= historyRetryAt && !streaming && !compacting && !unsettled;
+      if (alive && rpcReady && (!started || data.reset || (!syncing && (reconnected || retryHistory)))) {
+        started = true; syncHistory();
+      }
       if (!alive) endSession(data.error);
       if (atBottom) thread.scrollTop = thread.scrollHeight;
     } catch (e) {
