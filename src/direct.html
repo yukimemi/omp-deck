@@ -30,13 +30,48 @@ textarea { resize: vertical; width: 100%; }
 #thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .75rem; }
 #conversation, #activity { max-width: 64rem; margin: auto; display: grid; gap: .55rem; }
 #activity { margin-top: .55rem; }
+#completed-tools { max-width: 64rem; margin: .55rem auto 0; }
+#completed-list { display: grid; gap: .35rem; margin-top: .5rem; }
 .message, .panel, .notice { min-width: 0; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--card); overflow-wrap: anywhere; }
 .message.user { margin-left: min(2rem, 5vw); border-left: 3px solid var(--accent); }
 .message.assistant { margin-right: min(2rem, 5vw); }
 .message.streaming { border-color: var(--accent); }
-.message h3, .panel h2 { font-size: .85rem; margin: 0 0 .35rem; color: var(--muted); }
+.message > h3, .panel h2 { font-size: .85rem; margin: 0 0 .35rem; color: var(--muted); }
 .content { white-space: pre-wrap; overflow-wrap: anywhere; margin: .25rem 0; }
 pre { font: .85rem/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: .35rem 0; }
+.markdown { white-space: normal; overflow-x: auto; }
+.markdown > :first-child { margin-top: 0; }
+.markdown > :last-child { margin-bottom: 0; }
+.markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown table { margin: .5rem 0; }
+.markdown h1, .markdown h2, .markdown h3, .markdown h4, .markdown h5, .markdown h6 { margin: .85rem 0 .35rem; line-height: 1.25; }
+.markdown h1 { font-size: 1.45rem; }
+.markdown h2 { font-size: 1.25rem; }
+.markdown h3 { font-size: 1.1rem; }
+.markdown ul, .markdown ol { padding-left: 1.5rem; }
+.markdown blockquote { border-left: 3px solid var(--line); padding-left: .75rem; color: var(--muted); }
+.markdown table { border-collapse: collapse; }
+.markdown th, .markdown td { border: 1px solid var(--line); padding: .35rem .6rem; text-align: left; }
+.markdown th { background: var(--bg); }
+.markdown code { font-family: ui-monospace, monospace; background: var(--bg); border-radius: .2rem; padding: .1em .3em; }
+.markdown hr { border: 0; border-top: 1px solid var(--line); margin: .75rem 0; }
+.code-block { margin: .5rem 0; border: 1px solid var(--line); border-radius: .4rem; background: var(--bg); }
+.code-block > summary { padding: .4rem .6rem; color: var(--muted); font-size: .85rem; font-weight: 600; }
+.code-block pre { margin: 0; padding: .6rem; border-top: 1px solid var(--line); overflow-x: auto; white-space: pre; overflow-wrap: normal; }
+.code-block pre code { padding: 0; }
+.code-block {
+  --syn-keyword: #a62644; --syn-title: #7048b4; --syn-value: #005cc5; --syn-string: #087f5b; --syn-comment: #6a737d; --syn-built-in: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  .code-block { --syn-keyword: #ff7b72; --syn-title: #d2a8ff; --syn-value: #79c0ff; --syn-string: #7ee787; --syn-comment: #8b949e; --syn-built-in: #ffa657; }
+}
+.hljs-keyword, .hljs-type, .hljs-doctag, .hljs-template-tag { color: var(--syn-keyword); }
+.hljs-title, .hljs-section { color: var(--syn-title); }
+.hljs-attr, .hljs-attribute, .hljs-literal, .hljs-number, .hljs-variable, .hljs-meta, .hljs-operator { color: var(--syn-value); }
+.hljs-string, .hljs-regexp, .hljs-name, .hljs-selector-tag { color: var(--syn-string); }
+.hljs-comment, .hljs-quote { color: var(--syn-comment); }
+.hljs-built_in, .hljs-symbol { color: var(--syn-built-in); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: bold; }
 details > summary { cursor: pointer; overflow-wrap: anywhere; }
 .meta, .notice { color: var(--muted); font-size: .85rem; overflow-wrap: anywhere; white-space: pre-wrap; }
 .error { color: var(--error); }
@@ -79,7 +114,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   <section id="picker" class="panel" hidden><div class="row"><input class="grow" type="search" id="model-query" placeholder="Search models, provider/ or @role" aria-label="Search models"><button type="button" id="hide-picker">Done</button></div><div id="picker-status" class="meta" role="status"></div><div id="models"></div></section>
   <section id="help" class="panel" hidden><div class="row"><strong class="grow">Slash commands</strong><button type="button" id="hide-help">Done</button></div><div id="commands"></div></section>
 </header>
-<main id="thread" aria-label="Conversation"><div id="conversation"></div><div id="activity"></div></main>
+<main id="thread" aria-label="Conversation"><div id="conversation"></div><details id="completed-tools" class="notice" hidden><summary id="completed-summary">Completed tools</summary><div id="completed-list"></div></details><div id="activity"></div></main>
 <footer>
   <form id="composer">
     <div id="queue" hidden></div>
@@ -96,6 +131,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   </form>
 </footer>
 <dialog id="extension-dialog" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><form id="dialog-form"><div id="dialog-body"></div><div id="dialog-error" class="meta error" role="alert"></div><div id="dialog-actions" class="row"></div></form></dialog>
+<script src="/assets/direct-markdown.js"></script>
 <script>
 (() => {
   'use strict';
@@ -135,12 +171,18 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     $('activity').append(node); trimActivity();
   }
   function trimActivity() {
-    while ($('activity').childElementCount > 60) {
-      const child = Array.from($('activity').children).find(node => !node.dataset.running);
-      if (!child) break;
-      for (const [toolId, entry] of tools) if (entry.node === child) tools.delete(toolId);
-      child.remove();
+    for (const container of [$('activity'), $('completed-list')]) {
+      while (container.childElementCount > 60) {
+        const child = Array.from(container.children).find(node => !node.dataset.running);
+        if (!child) break;
+        for (const [toolId, entry] of tools) if (entry.node === child) tools.delete(toolId);
+        child.remove();
+      }
     }
+    const count = $('completed-list').childElementCount;
+    $('completed-tools').hidden = count === 0;
+    if (!count) $('completed-tools').open = false;
+    $('completed-summary').textContent = 'Completed tools · ' + count + ' recent';
   }
   function updateControls() {
     const ready = alive && rpcReady && connected && !closing;
@@ -210,11 +252,23 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   function imageSource(block) {
     return raster.has(block.mimeType) && typeof block.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(block.data) ? 'data:' + block.mimeType + ';base64,' + block.data : null;
   }
-  function renderContent(parent, value) {
-    if (typeof value === 'string') { parent.append(element('div', value, 'content')); return; }
+  function renderContent(parent, value, markdown = false) {
+    const textContent = text => {
+      const node = element('div', null, 'content');
+      if (markdown) {
+        try {
+          node.innerHTML = renderMarkdown(String(text));
+          node.className = 'content markdown';
+        } catch {
+          node.textContent = String(text);
+        }
+      } else node.textContent = String(text);
+      parent.append(node);
+    };
+    if (typeof value === 'string') { textContent(value); return; }
     for (const block of Array.isArray(value) ? value : []) {
       if (!block || typeof block !== 'object') continue;
-      if (block.type === 'text') parent.append(element('div', block.text || '', 'content'));
+      if (block.type === 'text') textContent(block.text || '');
       else if (block.type === 'thinking') {
         const detail = element('details'); detail.append(element('summary', 'Thinking'), element('pre', block.thinking || '')); parent.append(detail);
       } else if (block.type === 'toolCall' || block.type === 'toolcall') {
@@ -223,7 +277,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         const src = imageSource(block);
         if (src) { const img = element('img'); img.alt = 'Attached image'; img.loading = 'lazy'; img.src = src; parent.append(img); }
         else parent.append(element('div', '[Image]', 'meta'));
-      } else if (block.text) parent.append(element('div', block.text, 'content'));
+      } else if (block.text) textContent(block.text);
     }
   }
   function identity(message) {
@@ -244,7 +298,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     const label = m.role === 'user' ? 'You' : m.role === 'assistant' ? 'Assistant' : m.role === 'toolResult' ? 'Tool result · ' + (m.toolName || m.name || '') : m.customType || m.role || 'Message';
     const open = Array.from(node.querySelectorAll('details')).map(d => d.open);
     node.replaceChildren(element('h3', label + (record.active ? ' · streaming' : '')));
-    renderContent(node, m.content ?? m.text ?? m.summary ?? m.output ?? '');
+    renderContent(node, m.content ?? m.text ?? m.summary ?? m.output ?? '', m.role === 'assistant');
     if (m.errorMessage) node.append(element('div', m.errorMessage, 'error content'));
     if (m.isError) node.append(element('div', 'Tool failed', 'error meta'));
     if (m.stopReason === 'aborted') node.append(element('div', 'Aborted', 'meta'));
@@ -318,6 +372,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function clearView() {
     $('conversation').replaceChildren(); $('activity').replaceChildren(); records.length = 0; byMessageId.clear(); dirty.clear(); tools.clear();
+    $('completed-list').replaceChildren(); trimActivity();
   }
   function setQueue(snapshot) {
     queue = {steering: Array.isArray(snapshot?.steering) ? snapshot.steering : [], followUp: Array.isArray(snapshot?.followUp) ? snapshot.followUp : []};
@@ -394,12 +449,14 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     let entry = tools.get(toolId);
     if (!entry) {
       const node = element('details', null, 'notice'), heading = element('summary'), body = element('div');
-      node.append(heading, body); $('activity').append(node); entry = {node, heading, body}; tools.set(toolId, entry);
+      node.append(heading, body); entry = {node, heading, body}; tools.set(toolId, entry);
     }
     const done = frame.type === 'tool_execution_end';
     entry.heading.textContent = (frame.toolName || 'Tool') + (done ? frame.isError ? ' · failed' : ' · done' : ' · running');
     entry.heading.classList.toggle('error', !!frame.isError);
     if (done) delete entry.node.dataset.running; else entry.node.dataset.running = 'true';
+    const container = $(done && !frame.isError ? 'completed-list' : 'activity');
+    if (entry.node.parentElement !== container) container.append(entry.node);
     const payload = frame.result ?? frame.partialResult ?? frame.output ?? frame.args ?? frame.arguments ?? frame.delta;
     if (payload != null) {
       entry.body.replaceChildren();

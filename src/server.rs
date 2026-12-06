@@ -84,6 +84,7 @@ pub fn router_with_updater(
         .route("/api/sessions/{instance_id}", delete(api_stop))
         .route("/api/direct", get(api_direct_list).post(api_direct_start))
         .route("/direct/{id}", get(direct_page))
+        .route("/assets/direct-markdown.js", get(direct_markdown))
         .route("/api/direct/{id}", delete(api_direct_close))
         .route("/api/direct/{id}/events", get(api_direct_events))
         .route(
@@ -353,9 +354,22 @@ async fn direct_page(State(state): State<AppState>, Path(id): Path<String>) -> R
         return plain(StatusCode::NOT_FOUND, "no such Direct session");
     }
     (
-        [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")],
+        [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")],
         Html(include_str!("direct.html")),
     ).into_response()
+}
+
+async fn direct_markdown() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        concat!(
+            include_str!("vendor/markdown-it.min.js"),
+            "\n",
+            include_str!("vendor/highlight.min.js"),
+            "\n",
+            include_str!("direct-markdown.js"),
+        ),
+    )
 }
 
 #[derive(serde::Deserialize)]
