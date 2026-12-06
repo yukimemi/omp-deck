@@ -226,7 +226,10 @@ fn render_direct_card(session: &SessionInfo) -> String {
         ),
     };
     let chat = if session.alive {
-        format!("<a class=\"control\" href=\"/direct/{id}\">chat</a>")
+        format!(
+            "<a class=\"control\" href=\"/direct/{id}\" target=\"_blank\" \
+             rel=\"noopener noreferrer\">chat</a>"
+        )
     } else {
         String::new()
     };
@@ -543,7 +546,9 @@ mod tests {
     fn error_page_keeps_direct_session_controls() {
         let html = render_error("list failed", &[direct("d-1")]);
         assert!(html.contains("list failed"));
-        assert!(html.contains("href=\"/direct/d-1\""));
+        assert!(html.contains(
+            "href=\"/direct/d-1\" target=\"_blank\" rel=\"noopener noreferrer\">chat</a>"
+        ));
         assert!(html.contains("class=\"direct-close\" data-id=\"d-1\""));
         assert!(!html.contains("no live omp sessions"));
     }
