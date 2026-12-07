@@ -29,7 +29,8 @@ textarea { resize: vertical; width: 100%; }
 #draft { min-height: 4rem; max-height: 24dvh; }
 #thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .75rem; }
 #conversation { max-width: 64rem; margin: auto; display: grid; gap: .55rem; }
-#activity-panel { flex: none; max-height: 30dvh; overflow-y: auto; background: var(--card); border-bottom: 1px solid var(--line); padding: .35rem .75rem; }
+#activity-panel { flex: none; background: var(--card); border-bottom: 1px solid var(--line); padding: .35rem .75rem; }
+#activity-body { max-height: max(4rem, calc(30dvh - 2rem)); overflow-y: auto; overscroll-behavior: contain; }
 #activity, #completed-list { display: grid; gap: .35rem; margin-top: .35rem; }
 #completed-tools { margin-top: .35rem; }
 .message, .panel, .notice { min-width: 0; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--card); overflow-wrap: anywhere; }
@@ -114,7 +115,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   <section id="picker" class="panel" hidden><div class="row"><input class="grow" type="search" id="model-query" placeholder="Search models, provider/ or @role" aria-label="Search models"><button type="button" id="hide-picker">Done</button></div><div id="picker-status" class="meta" role="status"></div><div id="models"></div></section>
   <section id="help" class="panel" hidden><div class="row"><strong class="grow">Slash commands</strong><button type="button" id="hide-help">Done</button></div><div id="commands"></div></section>
 </header>
-<details id="activity-panel" class="meta" hidden><summary id="activity-summary" aria-live="polite">Activity</summary><div id="activity"></div><details id="completed-tools" class="notice" hidden><summary id="completed-summary">Recent tools</summary><div id="completed-list"></div></details></details>
+<details id="activity-panel" class="meta" hidden><summary id="activity-summary" aria-live="polite">Activity</summary><div id="activity-body"><div id="activity"></div><details id="completed-tools" class="notice" hidden><summary id="completed-summary">Recent tools</summary><div id="completed-list"></div></details></div></details>
 <main id="thread" aria-label="Conversation"><div id="conversation"></div></main>
 <footer>
   <form id="composer">
@@ -176,6 +177,13 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     if (key) node.dataset.noticeKey = key;
     if (!existing) container.append(node);
     trimActivity();
+    return node;
+  }
+  function revealNotice(text) {
+    const node = notice(text);
+    if (!node) return;
+    $('activity-panel').open = true;
+    node.scrollIntoView({block: 'nearest'});
   }
   function clearNotice(key) {
     for (const node of $('activity').children) {
@@ -185,9 +193,8 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function trimActivity() {
     for (const container of [$('activity'), $('completed-list')]) {
-      while (container.childElementCount > 60) {
-        const child = Array.from(container.children).find(node => !node.dataset.running);
-        if (!child) break;
+      const recent = Array.from(container.children).filter(node => !node.dataset.running);
+      for (const child of recent.slice(0, -60)) {
         for (const [toolId, entry] of tools) if (entry.node === child) tools.delete(toolId);
         child.remove();
       }
@@ -519,7 +526,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     }
     trimActivity();
   }
-  function frameEvent(frame) {
+  function frameEvent(frame, replaying = false) {
     switch (frame.type) {
       case 'response': handleResponse(frame); break;
       case 'message_start': case 'message_update': case 'message_end': messageEvent(frame); break;
@@ -528,7 +535,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         if (frame.isTerminal !== false || frame.yielded) streaming = false;
         unsettled = frame.isTerminal === false || !!frame.awaitingAsyncWork;
         if (!streaming) for (const record of records) if (record.active) { record.active = false; dirty.add(record); }
-        if (!streaming && !unsettled) retireRunningTools('result unavailable');
+        if (!streaming && !unsettled && !compacting) retireRunningTools('result unavailable');
         break;
       case 'session_settled':
         streaming = false; unsettled = false;
@@ -561,12 +568,17 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       case 'notice': notice(frame.message, frame.level === 'error'); break;
       case 'extension_error': notice('Extension: ' + str(frame.error), true); break;
       case 'rpc_frame_error': notice('RPC frame: ' + str(frame.error || frame.message || 'too large'), true); break;
-      case 'command_output':
-        notice(str(frame.text ?? frame.output ?? frame.message ?? frame.content ?? frame));
-        $('activity-panel').open = true;
+      case 'command_output': {
+        const text = str(frame.text ?? frame.output ?? frame.message ?? frame.content ?? frame);
+        if (replaying) notice(text); else revealNotice(text);
         break;
+      }
       case 'auto_compaction_start': case 'manual_compaction_start': compacting = true; notice('Compacting conversation…'); break;
-      case 'auto_compaction_end': case 'manual_compaction_end': compacting = false; notice(frame.errorMessage || (frame.aborted ? 'Compaction cancelled' : 'Compaction finished'), !!frame.errorMessage && !frame.skipped); break;
+      case 'auto_compaction_end': case 'manual_compaction_end':
+        compacting = false;
+        if (!streaming && !unsettled) retireRunningTools('result unavailable');
+        notice(frame.errorMessage || (frame.aborted ? 'Compaction cancelled' : 'Compaction finished'), !!frame.errorMessage && !frame.skipped);
+        break;
       case 'auto_retry_start': retrying = true; notice('Retrying… ' + str(frame.errorMessage || '')); break;
       case 'auto_retry_end': retrying = false; if (frame.errorMessage) notice(frame.errorMessage, true); break;
       case 'retry_fallback_applied': notice('Retrying with ' + str(frame.to)); break;
@@ -604,7 +616,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         else dismissDialog();
         for (const record of records) { record.active = false; dirty.add(record); }
       }
-      for (const frame of data.frames || []) { try { frameEvent(frame); } catch (e) { notice('Event: ' + e.message, true); } }
+      for (const frame of data.frames || []) { try { frameEvent(frame, !started || !!data.reset); } catch (e) { notice('Event: ' + e.message, true); } }
       if (data.reset) {
         for (const requestId of recoveringRequests) {
           const entry = pending.get(requestId);
@@ -856,8 +868,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         return;
       }
       case 'open_url':
-        notice('Open URL manually: ' + str(frame.launchUrl || frame.url) + '\n' + str(frame.instructions));
-        $('activity-panel').open = true;
+        revealNotice('Open URL manually: ' + str(frame.launchUrl || frame.url) + '\n' + str(frame.instructions));
         return;
       default:
         if (!dialogs.has(frame.id)) dialogs.set(frame.id, frame);

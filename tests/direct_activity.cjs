@@ -45,6 +45,7 @@ class Node {
     this.append(...nodes);
   }
   querySelectorAll() { return []; }
+  scrollIntoView() { this.scrolledIntoView = true; }
 }
 
 function chat() {
@@ -141,9 +142,23 @@ test('repeated recovery errors occupy one notice per operation and clear on reco
   assert.equal(ui.get('activity-panel').hidden, true);
 });
 
-test('command output still reveals the activity panel', () => {
+test('live command output reveals the newest notice but replay stays collapsed', () => {
   const ui = chat();
+  ui.frameEvent({ type: 'command_output', text: 'Old command result' }, true);
+  assert.equal(ui.get('activity-panel').open, false);
+  for (let i = 0; i < 61; i++) ui.frame('tool_execution_start', `tool-${i}`);
   ui.frameEvent({ type: 'command_output', text: 'Command result' });
   assert.equal(ui.get('activity-panel').open, true);
-  assert.deepEqual(ui.headings('activity'), ['Command result']);
+  assert.deepEqual(ui.headings('activity').filter(text => !text.endsWith(' · running')), ['Old command result', 'Command result']);
+  assert.equal(ui.get('activity').children.at(-1).scrolledIntoView, true);
+});
+
+test('running tools are not retired in the middle of compaction', () => {
+  const ui = chat();
+  ui.frame('tool_execution_start', 'a');
+  ui.frameEvent({ type: 'auto_compaction_start' });
+  ui.frameEvent({ type: 'agent_end', isTerminal: true });
+  assert.deepEqual(ui.headings('completed-list'), []);
+  ui.frameEvent({ type: 'auto_compaction_end' });
+  assert.deepEqual(ui.headings('completed-list'), ['bash · result unavailable']);
 });
