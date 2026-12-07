@@ -28,10 +28,11 @@ textarea { resize: vertical; width: 100%; }
 #composer { display: grid; gap: .4rem; max-width: 64rem; margin: auto; }
 #draft { min-height: 4rem; max-height: 24dvh; }
 #thread { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: .75rem; }
-#conversation, #activity { max-width: 64rem; margin: auto; display: grid; gap: .55rem; }
-#activity { margin-top: .55rem; }
-#completed-tools { max-width: 64rem; margin: .55rem auto 0; }
-#completed-list { display: grid; gap: .35rem; margin-top: .5rem; }
+#conversation { max-width: 64rem; margin: auto; display: grid; gap: .55rem; }
+#activity-panel { flex: none; background: var(--card); border-bottom: 1px solid var(--line); padding: .35rem .75rem; }
+#activity-body { max-height: max(4rem, calc(30dvh - 2rem)); overflow-y: auto; overscroll-behavior: contain; }
+#activity, #completed-list { display: grid; gap: .35rem; margin-top: .35rem; }
+#completed-tools { margin-top: .35rem; }
 .message, .panel, .notice { min-width: 0; padding: .65rem .8rem; border: 1px solid var(--line); border-radius: .55rem; background: var(--card); overflow-wrap: anywhere; }
 .message.user { margin-left: min(2rem, 5vw); border-left: 3px solid var(--accent); }
 .message.assistant { margin-right: min(2rem, 5vw); }
@@ -114,7 +115,8 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   <section id="picker" class="panel" hidden><div class="row"><input class="grow" type="search" id="model-query" placeholder="Search models, provider/ or @role" aria-label="Search models"><button type="button" id="hide-picker">Done</button></div><div id="picker-status" class="meta" role="status"></div><div id="models"></div></section>
   <section id="help" class="panel" hidden><div class="row"><strong class="grow">Slash commands</strong><button type="button" id="hide-help">Done</button></div><div id="commands"></div></section>
 </header>
-<main id="thread" aria-label="Conversation"><div id="conversation"></div><details id="completed-tools" class="notice" hidden><summary id="completed-summary">Completed tools</summary><div id="completed-list"></div></details><div id="activity"></div></main>
+<details id="activity-panel" class="meta" hidden><summary id="activity-summary" aria-live="polite">Activity</summary><div id="activity-body"><div id="activity"></div><details id="completed-tools" class="notice" hidden><summary id="completed-summary">Recent tools</summary><div id="completed-list"></div></details></div></details>
+<main id="thread" aria-label="Conversation"><div id="conversation"></div></main>
 <footer>
   <form id="composer">
     <div id="queue" hidden></div>
@@ -165,16 +167,34 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   function readStore(name) { try { return sessionStorage.getItem(key + name); } catch (_) { return null; } }
   function store(name, value) { try { sessionStorage.setItem(key + name, value); } catch (_) { /* In-memory draft is retained. */ } }
   function say(text, error = false) { $('draft-status').textContent = text; $('draft-status').classList.toggle('error', error); }
-  function notice(text, error = false) {
+  function notice(text, error = false, key) {
     if (!text) return;
-    const node = element('div', text, 'notice' + (error ? ' error' : ''));
-    $('activity').append(node); trimActivity();
+    const container = $('activity');
+    const existing = key && Array.from(container.children).find(node => node.dataset.noticeKey === key);
+    const node = existing || element('div', null, 'notice');
+    node.textContent = text;
+    node.classList.toggle('error', error);
+    if (key) node.dataset.noticeKey = key;
+    if (!existing) container.append(node);
+    trimActivity();
+    return node;
+  }
+  function revealNotice(text) {
+    const node = notice(text);
+    if (!node) return;
+    $('activity-panel').open = true;
+    node.scrollIntoView({block: 'nearest'});
+  }
+  function clearNotice(key) {
+    for (const node of $('activity').children) {
+      if (node.dataset.noticeKey === key) { node.remove(); break; }
+    }
+    trimActivity();
   }
   function trimActivity() {
     for (const container of [$('activity'), $('completed-list')]) {
-      while (container.childElementCount > 60) {
-        const child = Array.from(container.children).find(node => !node.dataset.running);
-        if (!child) break;
+      const recent = Array.from(container.children).filter(node => !node.dataset.running);
+      for (const child of recent.slice(0, -60)) {
         for (const [toolId, entry] of tools) if (entry.node === child) tools.delete(toolId);
         child.remove();
       }
@@ -182,7 +202,19 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     const count = $('completed-list').childElementCount;
     $('completed-tools').hidden = count === 0;
     if (!count) $('completed-tools').open = false;
-    $('completed-summary').textContent = 'Completed tools · ' + count + ' recent';
+    $('completed-summary').textContent = 'Recent tools · ' + count;
+    const running = Array.from($('activity').children).filter(node => node.dataset.running).length;
+    const notices = $('activity').childElementCount - running;
+    const parts = [];
+    if (running) parts.push(running + ' running');
+    if (count) parts.push(count + ' recent');
+    if (notices) {
+      const errors = Array.from($('activity').children).filter(node => node.classList.contains('error')).length;
+      parts.push(notices + (notices === 1 ? ' notice' : ' notices') + (errors ? ' (' + errors + ' error' + (errors === 1 ? '' : 's') + ')' : ''));
+    }
+    $('activity-panel').hidden = !parts.length;
+    if (!parts.length) $('activity-panel').open = false;
+    $('activity-summary').textContent = ['Activity', ...parts].join(' · ');
   }
   function updateControls() {
     const ready = alive && rpcReady && connected && !closing;
@@ -351,6 +383,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       record.message = (Array.isArray(message.content) || typeof message.content === 'string') ? message : applyDelta({...record.message, ...message}, event);
     } else record.message = message;
     record.active = frame.type !== 'message_end'; dirty.add(record);
+    if (frame.type === 'message_end') reconcileToolResult(message);
   }
   function replaceHistory(messages) {
     if (!Array.isArray(messages)) throw new Error('Invalid message history');
@@ -365,6 +398,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       const record = (match && available.get(match)?.shift()) || {node: element('article', null, 'message'), active: false, messageId: null};
       if (!record.active) record.message = message;
       next.push(record); used.add(record); dirty.add(record);
+      reconcileToolResult(message);
     }
     // An in-flight assistant may not yet be part of the durable message list.
     for (const record of records) if (record.active && !used.has(record)) { next.push(record); used.add(record); }
@@ -393,6 +427,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     if (!state || typeof state !== 'object') return;
     if (sessionId && state.sessionId && sessionId !== state.sessionId) {
       for (const record of records) { record.active = false; dirty.add(record); }
+      retireRunningTools();
       if (!syncing) syncHistory();
     }
     sessionId = state.sessionId || ''; sessionName = state.sessionName || '';
@@ -401,6 +436,8 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     setModel(state.model, state.configuredThinkingLevel ?? state.thinkingLevel);
     setQueue(state.queuedMessages);
     if (!streaming) for (const record of records) if (record.active) { record.active = false; dirty.add(record); }
+    if (!streaming && !unsettled && !compacting) retireRunningTools('result unavailable');
+    clearNotice('state');
   }
   async function pageHistory() {
     const messages = []; let pageCursor;
@@ -421,7 +458,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     syncing = true;
     let historyRestored = false;
     const state = request({type: 'get_state'}, {apply: applyState, timeout: 30000})
-      .then(() => true, e => { notice('State: ' + e.message, true); return false; });
+      .then(() => true, e => { notice('State: ' + e.message, true, 'state'); return false; });
     try {
       if (pagedRecovery) {
         pagedRecovery = false;
@@ -436,30 +473,54 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         try { await pageHistory(); retryHistoryWhenSettled = false; historyRestored = true; }
         catch (pageError) {
           retryHistoryWhenSettled = pageError.code === 'session_busy' || pageError.code === 'stale_cursor';
-          notice('History could not be fully restored: ' + pageError.message, true);
+          notice('History could not be fully restored: ' + pageError.message, true, 'history');
         }
       }
     } finally {
       const stateRestored = await state;
+      if (historyRestored) clearNotice('history');
       historyRetryAt = historyRestored && stateRestored ? 0 : Date.now() + 3000;
       syncing = false; updateControls();
       if (syncAgain) { syncAgain = false; syncHistory(); }
     }
   }
-  function refreshState() { if (alive && rpcReady) request({type: 'get_state'}, {apply: applyState}).catch(e => notice(e.message, true)); }
+  function refreshState() { if (alive && rpcReady) request({type: 'get_state'}, {apply: applyState}).catch(e => notice('State: ' + e.message, true, 'state')); }
+  function setToolStatus(entry, status) {
+    entry.status = status;
+    entry.heading.textContent = entry.name + ' · ' + status;
+    entry.heading.classList.toggle('error', status === 'failed');
+    if (status === 'running') entry.node.dataset.running = 'true'; else delete entry.node.dataset.running;
+    const container = $(status === 'running' ? 'activity' : 'completed-list');
+    if (entry.node.parentElement !== container) {
+      entry.node.open = false;
+      container.append(entry.node);
+    }
+  }
+  function retireRunningTools(status = 'unconfirmed') {
+    for (const entry of tools.values()) {
+      if (entry.status === 'running' || (entry.status === 'unconfirmed' && status !== 'unconfirmed')) setToolStatus(entry, status);
+    }
+    trimActivity();
+  }
+  function reconcileToolResult(message) {
+    if (message.role !== 'toolResult' || !message.toolCallId) return;
+    const entry = tools.get(message.toolCallId);
+    if (entry && entry.status !== 'done' && entry.status !== 'failed') {
+      toolEvent({ type: 'tool_execution_end', toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, result: message });
+    }
+  }
   function toolEvent(frame) {
     const toolId = frame.toolCallId || frame.id || frame.toolName;
     let entry = tools.get(toolId);
     if (!entry) {
       const node = element('details', null, 'notice'), heading = element('summary'), body = element('div');
-      node.append(heading, body); entry = {node, heading, body}; tools.set(toolId, entry);
+      node.append(heading, body); entry = {node, heading, body, name: frame.toolName || 'Tool'}; tools.set(toolId, entry);
     }
     const done = frame.type === 'tool_execution_end';
-    entry.heading.textContent = (frame.toolName || 'Tool') + (done ? frame.isError ? ' · failed' : ' · done' : ' · running');
-    entry.heading.classList.toggle('error', !!frame.isError);
-    if (done) delete entry.node.dataset.running; else entry.node.dataset.running = 'true';
-    const container = $(done && !frame.isError ? 'completed-list' : 'activity');
-    if (entry.node.parentElement !== container) container.append(entry.node);
+    // A delayed stream update must not resurrect a confirmed terminal result.
+    if (!done && entry.status && entry.status !== 'running' && entry.status !== 'unconfirmed') return;
+    entry.name = frame.toolName || entry.name;
+    setToolStatus(entry, done ? frame.isError ? 'failed' : 'done' : 'running');
     const payload = frame.result ?? frame.partialResult ?? frame.output ?? frame.args ?? frame.arguments ?? frame.delta;
     if (payload != null) {
       entry.body.replaceChildren();
@@ -468,7 +529,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     }
     trimActivity();
   }
-  function frameEvent(frame) {
+  function frameEvent(frame, replaying = false) {
     switch (frame.type) {
       case 'response': handleResponse(frame); break;
       case 'message_start': case 'message_update': case 'message_end': messageEvent(frame); break;
@@ -477,9 +538,11 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         if (frame.isTerminal !== false || frame.yielded) streaming = false;
         unsettled = frame.isTerminal === false || !!frame.awaitingAsyncWork;
         if (!streaming) for (const record of records) if (record.active) { record.active = false; dirty.add(record); }
+        if (!streaming && !unsettled && !compacting) retireRunningTools('result unavailable');
         break;
       case 'session_settled':
         streaming = false; unsettled = false;
+        retireRunningTools('result unavailable');
         if (retryHistoryWhenSettled) { retryHistoryWhenSettled = false; syncHistory(); }
         break;
       case 'prompt_result': {
@@ -490,7 +553,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         }
         promptTickets.delete(frame.id);
         if (ticket && ticket.text.trim().startsWith('/')) refreshState();
-        if (frame.sessionSettled) { streaming = false; unsettled = false; }
+        if (frame.sessionSettled) { streaming = false; unsettled = false; retireRunningTools('result unavailable'); }
         break;
       }
       case 'queue_update': setQueue(frame); break;
@@ -508,9 +571,17 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       case 'notice': notice(frame.message, frame.level === 'error'); break;
       case 'extension_error': notice('Extension: ' + str(frame.error), true); break;
       case 'rpc_frame_error': notice('RPC frame: ' + str(frame.error || frame.message || 'too large'), true); break;
-      case 'command_output': notice(str(frame.text ?? frame.output ?? frame.message ?? frame.content ?? frame)); break;
+      case 'command_output': {
+        const text = str(frame.text ?? frame.output ?? frame.message ?? frame.content ?? frame);
+        if (replaying) notice(text); else revealNotice(text);
+        break;
+      }
       case 'auto_compaction_start': case 'manual_compaction_start': compacting = true; notice('Compacting conversation…'); break;
-      case 'auto_compaction_end': case 'manual_compaction_end': compacting = false; notice(frame.errorMessage || (frame.aborted ? 'Compaction cancelled' : 'Compaction finished'), !!frame.errorMessage && !frame.skipped); break;
+      case 'auto_compaction_end': case 'manual_compaction_end':
+        compacting = false;
+        if (!streaming && !unsettled) retireRunningTools('result unavailable');
+        notice(frame.errorMessage || (frame.aborted ? 'Compaction cancelled' : 'Compaction finished'), !!frame.errorMessage && !frame.skipped);
+        break;
       case 'auto_retry_start': retrying = true; notice('Retrying… ' + str(frame.errorMessage || '')); break;
       case 'auto_retry_end': retrying = false; if (frame.errorMessage) notice(frame.errorMessage, true); break;
       case 'retry_fallback_applied': notice('Retrying with ' + str(frame.to)); break;
@@ -523,6 +594,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function endSession(error) {
     exited = true; alive = false; streaming = false; unsettled = false; compacting = false;
+    retireRunningTools('result unavailable');
     notice(error || 'The omp process has exited.', !!error);
     for (const [requestId] of pending) finishRequest(requestId, new Error('Session ended before the command was confirmed.'));
     for (const ticket of promptTickets.values()) if (ticket.accepted) restoreOffer(ticket, 'Session ended before prompt completion');
@@ -538,6 +610,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       const reconnected = !connected;
       connected = true; alive = !!data.alive; rpcReady = !!data.ready;
       if (data.reset) {
+        retireRunningTools();
         notice('Replay gap — restoring current history.');
         // A reset also replays every still-unanswered extension request.
         const previousDialog = dialogs.get(currentDialog);
@@ -546,7 +619,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         else dismissDialog();
         for (const record of records) { record.active = false; dirty.add(record); }
       }
-      for (const frame of data.frames || []) { try { frameEvent(frame); } catch (e) { notice('Event: ' + e.message, true); } }
+      for (const frame of data.frames || []) { try { frameEvent(frame, !started || !!data.reset); } catch (e) { notice('Event: ' + e.message, true); } }
       if (data.reset) {
         for (const requestId of recoveringRequests) {
           const entry = pending.get(requestId);
@@ -567,6 +640,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       if (atBottom) thread.scrollTop = thread.scrollHeight;
     } catch (e) {
       connected = false;
+      retireRunningTools();
       if (e.status === 404 || e.status === 410) endSession('Direct session not found.');
     } finally {
       polling = false; updateControls(); schedulePoll(connected ? 350 : 1500);
@@ -796,7 +870,9 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         else if (frame.text) restoreOffer({text: frame.text, images: []}, 'Extension supplied editor text');
         return;
       }
-      case 'open_url': notice('Open URL manually: ' + str(frame.launchUrl || frame.url) + '\n' + str(frame.instructions)); return;
+      case 'open_url':
+        revealNotice('Open URL manually: ' + str(frame.launchUrl || frame.url) + '\n' + str(frame.instructions));
+        return;
       default:
         if (!dialogs.has(frame.id)) dialogs.set(frame.id, frame);
     }
