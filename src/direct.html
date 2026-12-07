@@ -189,7 +189,10 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     $('status').textContent = exited ? 'Session ended' : closing ? 'Closing…' : !connected ? 'Connecting / reconnecting…' : !rpcReady ? 'Starting omp…' : compacting ? 'Compacting…' : retrying ? 'Retrying…' : streaming ? 'Streaming…' : unsettled ? 'Background work…' : 'Ready';
     $('session-meta').textContent = sessionId;
     $('session-meta').title = sessionId;
-    $('title').textContent = sessionName || 'Direct chat';
+    const title = sessionName || 'Direct chat';
+    $('title').textContent = title;
+    const tabTitle = title + ' · omp deck';
+    if (document.title !== tabTitle) document.title = tabTitle;
     $('model').textContent = modelName ? modelName + (thinking ? ' · ' + thinking : '') : 'Model';
     $('close').disabled = !alive || !connected || closing;
     $('model').disabled = !ready;
