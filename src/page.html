@@ -142,7 +142,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
           suSay("updating to " + (data.tag || "a newer release") + "; reloading shortly", false);
           // The handover briefly drops every connection, so this waits out
           // the restart rather than reloading into a closed port.
-          setTimeout(function () { location.reload(); }, 8000);
+          setTimeout(reloadAfterDirect, 8000);
         });
       }
       if (r.status === 200) { suSay("already up to date", false); suBtn.disabled = false; suBtn.hidden = true; return; }
@@ -253,6 +253,11 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
     }).catch(function (e) { loaded = false; say("could not load choices: " + e, true); });
   });
   var directLaunches = 0;
+  var reloadPending = false;
+  function reloadAfterDirect() {
+    if (directLaunches) { reloadPending = true; return; }
+    location.reload();
+  }
   function launchDirect(url, options, report, onStarted) {
     var tab = window.open("about:blank", "_blank");
     if (!tab) {
@@ -273,7 +278,10 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       tab.close();
       report("Direct launch failed: " + e, true);
       return false;
-    }).finally(function () { directLaunches--; });
+    }).finally(function () {
+      directLaunches--;
+      if (!directLaunches && reloadPending) reloadAfterDirect();
+    });
   }
   document.getElementById("ns-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
@@ -307,7 +315,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
             : { path: repo.value, model: model.value || null })
         });
     req.then(function (r) {
-      if (r.status === 202) { say((sessionId ? "resuming" : "started") + "; it should appear below shortly", false); box.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
+      if (r.status === 202) { say((sessionId ? "resuming" : "started") + "; it should appear below shortly", false); box.open = false; setTimeout(reloadAfterDirect, 3000); return; }
       return r.text().then(function (t) { say("failed (" + r.status + "): " + t, true); });
     }).catch(function (e) { say("failed: " + e, true); }).then(function () { go.disabled = !repo.value; });
   });
@@ -393,7 +401,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ session_id: btn.dataset.id })
     }).then(function (r) {
-      if (r.status === 202) { pastSay("resuming; it should appear below shortly", false); past.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
+      if (r.status === 202) { pastSay("resuming; it should appear below shortly", false); past.open = false; setTimeout(reloadAfterDirect, 3000); return; }
       return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); buttons.forEach(function (b) { b.disabled = false; }); });
     }).catch(function (e) { pastSay("failed: " + e, true); buttons.forEach(function (b) { b.disabled = false; }); });
   });
@@ -428,7 +436,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       method: "POST",
       url: function (id) { return "/api/direct/" + id + "/collab"; },
       prompt: function () { return "Switch this session to Collab? Direct chat closes and the session restarts as a regular omp process."; },
-      done: function () { setTimeout(function () { location.reload(); }, 3000); }
+      done: function () { setTimeout(reloadAfterDirect, 3000); }
     },
     "direct-close": {
       method: "DELETE",
@@ -450,8 +458,8 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       return;
     }
     fetch(action.url(btn.dataset.id), { method: action.method }).then(function (r) {
-      if (r.status === 202) { return action.done ? action.done(r) : location.reload(); }
-      if (r.ok) { location.reload(); return; }
+      if (r.status === 202) { return action.done ? action.done(r) : reloadAfterDirect(); }
+      if (r.ok) { reloadAfterDirect(); return; }
       return r.text().then(function (t) { window.alert("failed (" + r.status + "): " + t); btn.disabled = false; });
     }).catch(function (e) { window.alert("failed: " + e); btn.disabled = false; });
   });
