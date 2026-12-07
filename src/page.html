@@ -296,8 +296,8 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
         body: JSON.stringify(sessionId ? { path: repo.value, resume: sessionId } : isRemote()
           ? { remote: repo.value.slice(7), model: model.value || null }
           : { path: repo.value, model: model.value || null })
-      }, say, function () { box.open = false; }).then(function (ok) {
-        if (!ok) go.disabled = !repo.value;
+      }, say, function () { box.open = false; }).then(function () {
+        go.disabled = !repo.value;
       });
       return;
     }
