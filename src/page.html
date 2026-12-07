@@ -252,21 +252,48 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       if (repos.length === 0) say(both[0].hint || "No repositories found under the configured roots.", false);
     }).catch(function (e) { loaded = false; say("could not load choices: " + e, true); });
   });
+  var directLaunches = 0;
+  function launchDirect(url, options, report, onStarted) {
+    var tab = window.open("about:blank", "_blank");
+    if (!tab) {
+      report("Allow pop-ups for omp deck to open Direct chat in a new tab.", true);
+      return Promise.resolve(false);
+    }
+    tab.opener = null;
+    directLaunches++;
+    return fetch(url, options).then(function (r) {
+      if (r.status !== 202) return r.text().then(function (t) { throw new Error("failed (" + r.status + "): " + t); });
+      return r.json();
+    }).then(function (d) {
+      if (!tab.closed) tab.location.href = "/direct/" + encodeURIComponent(d.id);
+      onStarted();
+      setTimeout(maybeReload, 3000);
+      return true;
+    }).catch(function (e) {
+      tab.close();
+      report("Direct launch failed: " + e, true);
+      return false;
+    }).finally(function () { directLaunches--; });
+  }
   document.getElementById("ns-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     go.disabled = true;
     var sessionId = isRemote() ? "" : resume.value;
     say(sessionId ? "resuming..." : isRemote() ? "cloning..." : "starting...", false);
     var direct = mode.value === "direct";
-    var req = direct
-      ? fetch("/api/direct", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(sessionId ? { path: repo.value, resume: sessionId } : isRemote()
-            ? { remote: repo.value.slice(7), model: model.value || null }
-            : { path: repo.value, model: model.value || null })
-        })
-      : sessionId
+    if (direct) {
+      launchDirect("/api/direct", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(sessionId ? { path: repo.value, resume: sessionId } : isRemote()
+          ? { remote: repo.value.slice(7), model: model.value || null }
+          : { path: repo.value, model: model.value || null })
+      }, say, function () { box.open = false; }).then(function (ok) {
+        if (!ok) go.disabled = !repo.value;
+      });
+      return;
+    }
+    var req = sessionId
       ? fetch("/api/repos/" + encodeURIComponent(repo.value) + "/sessions/resume", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -280,7 +307,6 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
             : { path: repo.value, model: model.value || null })
         });
     req.then(function (r) {
-      if (r.status === 202 && direct) return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); });
       if (r.status === 202) { say((sessionId ? "resuming" : "started") + "; it should appear below shortly", false); box.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
       return r.text().then(function (t) { say("failed (" + r.status + "): " + t, true); });
     }).catch(function (e) { say("failed: " + e, true); }).then(function () { go.disabled = !repo.value; });
@@ -352,18 +378,27 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
     buttons.forEach(function (b) { b.disabled = true; });
     var direct = btn.dataset.mode === "direct";
     pastSay("resuming...", false);
-    fetch(direct ? "/api/direct" : "/api/past-sessions/resume", {
+    if (direct) {
+      launchDirect("/api/direct", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ resume: btn.dataset.id })
+      }, pastSay, function () { past.open = false; }).then(function (ok) {
+        if (!ok) buttons.forEach(function (b) { b.disabled = false; });
+      });
+      return;
+    }
+    fetch("/api/past-sessions/resume", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(direct ? { resume: btn.dataset.id } : { session_id: btn.dataset.id })
+      body: JSON.stringify({ session_id: btn.dataset.id })
     }).then(function (r) {
-      if (r.status === 202 && direct) return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); });
       if (r.status === 202) { pastSay("resuming; it should appear below shortly", false); past.open = false; setTimeout(function () { location.reload(); }, 3000); return; }
       return r.text().then(function (t) { pastSay("failed (" + r.status + "): " + t, true); buttons.forEach(function (b) { b.disabled = false; }); });
     }).catch(function (e) { pastSay("failed: " + e, true); buttons.forEach(function (b) { b.disabled = false; }); });
   });
   // The auto-refresh would wipe a half-filled form or a filtered list, so it pauses while either is open.
-  function maybeReload() { if (!document.hidden && !box.open && !past.open) location.reload(); }
+  function maybeReload() { if (!directLaunches && !document.hidden && !box.open && !past.open) location.reload(); }
   setInterval(maybeReload, 15000);
   // Background/mobile tabs throttle or fully suspend the interval above, so a
   // session named while the tab was hidden (e.g. the phone screen locked)
@@ -387,7 +422,7 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
       method: "POST",
       url: function (id) { return "/api/sessions/" + id + "/direct"; },
       prompt: function () { return "Switch this session to Direct? The process restarts under the deck's own web chat and Collab guests are disconnected."; },
-      done: function (r) { return r.json().then(function (d) { location.href = "/direct/" + encodeURIComponent(d.id); }); }
+      newTab: true
     },
     "to-collab": {
       method: "POST",
@@ -408,6 +443,12 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
     var prompt = action.prompt(btn);
     if (prompt && !window.confirm(prompt)) return;
     btn.disabled = true;
+    if (action.newTab) {
+      launchDirect(action.url(btn.dataset.id), { method: action.method }, function (text) { window.alert(text); }, function () {}).then(function (ok) {
+        if (!ok) btn.disabled = false;
+      });
+      return;
+    }
     fetch(action.url(btn.dataset.id), { method: action.method }).then(function (r) {
       if (r.status === 202) { return action.done ? action.done(r) : location.reload(); }
       if (r.ok) { location.reload(); return; }
