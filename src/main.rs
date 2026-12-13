@@ -6,6 +6,7 @@ use omp_deck::repos;
 use omp_deck::server::Launcher;
 use omp_deck::update::{self, RealUpdater};
 use omp_deck::{notify, now_ms, server, view};
+use std::future::IntoFuture;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -31,6 +32,40 @@ fn register_listener(mut address: SocketAddr) -> std::io::Result<tempfile::Named
         .tempfile_in(dir)?;
     writeln!(file, "http://{address}")?;
     Ok(file)
+}
+
+/// Resolves when the user asks the server to stop: Ctrl+C everywhere,
+/// SIGTERM / SIGHUP on Unix, and console close on Windows. A handler that cannot be
+/// installed never resolves, so a setup failure cannot stop the server.
+async fn stop_signal() {
+    async fn or_pending<T, E>(installed: Result<T, E>) -> T {
+        match installed {
+            Ok(value) => value,
+            Err(_) => std::future::pending().await,
+        }
+    }
+    let ctrl_c = async { or_pending(tokio::signal::ctrl_c().await).await };
+    #[cfg(unix)]
+    let platform = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = or_pending(signal(SignalKind::terminate())).await;
+        let mut hangup = or_pending(signal(SignalKind::hangup())).await;
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    };
+    #[cfg(windows)]
+    let platform = async {
+        let mut close = or_pending(tokio::signal::windows::ctrl_close()).await;
+        close.recv().await;
+    };
+    #[cfg(not(any(unix, windows)))]
+    let platform = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = platform => {}
+    }
 }
 
 const REPO_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -219,12 +254,22 @@ async fn serve(
     // `axum::serve` return, which drops the `TcpListener` and frees the
     // port. Only after that does the successor get spawned -- spawning it
     // any earlier would race it for the port (see `update::spawn_successor`).
-    axum::serve(listener, router)
+    let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = restart_rx.wait_for(|v| *v).await;
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .into_future();
+    tokio::select! {
+        result = server => result.map_err(|e| e.to_string())?,
+        () = stop_signal() => {
+            // An ordinary stop (Ctrl+C, SIGTERM, closing the console) used
+            // to kill the process without running destructors, leaving the
+            // listener file behind. Remove it, then exit as promptly as the
+            // signal would have: no successor, no waiting on open streams.
+            drop(registration);
+            std::process::exit(130);
+        }
+    }
     drop(registration);
     update::spawn_successor(
         &exe,
