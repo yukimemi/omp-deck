@@ -6,9 +6,32 @@ use omp_deck::repos;
 use omp_deck::server::Launcher;
 use omp_deck::update::{self, RealUpdater};
 use omp_deck::{notify, now_ms, server, view};
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+fn register_listener(mut address: SocketAddr) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = dirs::home_dir()
+        .ok_or(std::io::ErrorKind::NotFound)?
+        .join(".omp-deck")
+        .join("listeners");
+    std::fs::create_dir_all(&dir)?;
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("{}-", std::process::id()))
+        .suffix(".url")
+        .tempfile_in(dir)?;
+    writeln!(file, "http://{address}")?;
+    Ok(file)
+}
 
 const REPO_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const REMOTE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -178,6 +201,13 @@ async fn serve(
         .map_err(|e| format!("cannot bind {}: {e}", chosen.addr))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     println!("http://{local}/");
+    let registration = match register_listener(local) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!("omp-deck: cannot register local listener: {err}");
+            None
+        }
+    };
     if let Some(webhook) = &discord_webhook {
         tokio::spawn(notify::run(omp.clone(), webhook.clone()));
     }
@@ -195,6 +225,7 @@ async fn serve(
         })
         .await
         .map_err(|e| e.to_string())?;
+    drop(registration);
     update::spawn_successor(
         &exe,
         local,

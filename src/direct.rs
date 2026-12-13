@@ -305,10 +305,26 @@ impl DirectSessions {
     }
 
     pub fn events(&self, id: &str, after: u64) -> Option<Events> {
-        let session = self.sessions.lock().unwrap().get(id).cloned()?;
+        self.events_for(id, after, None).ok()
+    }
+
+    pub(crate) fn events_for(
+        &self,
+        id: &str,
+        after: u64,
+        expected: Option<&str>,
+    ) -> Result<Events, DirectError> {
+        let session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(DirectError::NotFound)?;
         let state = session.state.lock().unwrap();
+        state.check_session(expected)?;
         let (frames, cursor, reset) = state.replay.since(after);
-        Some(Events {
+        Ok(Events {
             frames,
             cursor,
             reset,
@@ -354,7 +370,16 @@ impl DirectSessions {
         })
     }
 
-    pub async fn send(&self, id: &str, mut command: Value) -> Result<(), DirectError> {
+    pub async fn send(&self, id: &str, command: Value) -> Result<(), DirectError> {
+        self.send_for(id, command, None)
+    }
+
+    pub(crate) fn send_for(
+        &self,
+        id: &str,
+        mut command: Value,
+        expected: Option<&str>,
+    ) -> Result<(), DirectError> {
         let session = self
             .sessions
             .lock()
@@ -382,6 +407,7 @@ impl DirectSessions {
             .try_acquire_many_owned(bytes.len() as u32)
             .map_err(|_| DirectError::Unavailable("RPC command queue is full".into()))?;
         let mut state = session.state.lock().unwrap();
+        state.check_session(expected)?;
         if !state.alive || *session.close.borrow() || state.switching {
             return Err(DirectError::Unavailable(
                 state
@@ -985,6 +1011,25 @@ fn text(value: &Value, name: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
+}
+
+impl SessionState {
+    fn check_session(&self, expected: Option<&str>) -> Result<(), DirectError> {
+        if let Some(expected) = expected {
+            if self.pending_commands.iter().any(|command| {
+                matches!(
+                    command.kind.as_str(),
+                    "new_session" | "switch_session" | "clear_context"
+                )
+            }) {
+                return Err(DirectError::Busy("Direct conversation is changing".into()));
+            }
+            if self.activity.session_id.as_deref() != Some(expected) {
+                return Err(DirectError::NotFound);
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Activity {
@@ -1856,6 +1901,47 @@ mod tests {
             }),
         );
         receiver
+    }
+
+    #[tokio::test]
+    async fn bound_clients_cannot_read_or_send_to_a_new_conversation() {
+        let sessions = DirectSessions::default();
+        let mut receiver = idle_session(&sessions, "direct-1", Some("original"), false);
+        let prompt = json!({"type":"prompt","id":"neovim","message":"hello"});
+        assert!(sessions.events_for("direct-1", 0, Some("original")).is_ok());
+
+        sessions
+            .send("direct-1", json!({"type":"new_session","id":"browser"}))
+            .await
+            .unwrap();
+        receiver.try_recv().unwrap();
+        assert!(matches!(
+            sessions.send_for("direct-1", prompt.clone(), Some("original")),
+            Err(DirectError::Busy(_))
+        ));
+
+        let session = sessions.sessions.lock().unwrap()["direct-1"].clone();
+        {
+            let mut state = session.state.lock().unwrap();
+            state.pending_commands.clear();
+            state.activity.session_id = Some("replacement".into());
+        }
+        assert!(matches!(
+            sessions.events_for("direct-1", 0, Some("original")),
+            Err(DirectError::NotFound)
+        ));
+        assert!(matches!(
+            sessions.send_for("direct-1", prompt.clone(), Some("original")),
+            Err(DirectError::NotFound)
+        ));
+        assert!(receiver.try_recv().is_err());
+        sessions
+            .send_for("direct-1", prompt, Some("replacement"))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&receiver.try_recv().unwrap().bytes).unwrap()["message"],
+            "hello"
+        );
     }
 
     #[tokio::test]

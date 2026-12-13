@@ -181,6 +181,15 @@ successful launch returns `202` and `{"id":"..."}` for `/direct/<id>`.
 Closing a session uses `DELETE /api/direct/<id>`. Initial startup errors
 appear in the chat.
 
+External clients can discover ready Direct conversations with `GET /api/direct`
+(`{"version":1,"sessions":[{"id":"<Direct id>","sessionId":"<omp session id>"}]}`).
+Read `GET /api/direct/<id>/events?after=<cursor>` and send RPC commands with
+`POST /api/direct/<id>/command`. Clients that open a known conversation should
+add `sessionId=<omp session id>` to both requests. The deck refuses those
+requests with `409` during a session switch and `404` if the ID no longer
+matches. Discovery does not query or require Collab.
+A running deck also registers its URL under `~/.omp-deck/listeners/` for opt-in local clients.
+
 Switching connection keeps the omp session: `POST /api/sessions/<instanceId>/direct`
 stops a Collab process and reopens its session as a Direct child (`202` and
 `{"id":"..."}`), and `POST /api/direct/<id>/collab` closes a Direct child and
