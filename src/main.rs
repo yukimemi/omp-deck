@@ -35,8 +35,12 @@ fn register_listener(mut address: SocketAddr) -> std::io::Result<tempfile::Named
 }
 
 /// Resolves when the user asks the server to stop: Ctrl+C everywhere,
-/// SIGTERM / SIGHUP on Unix, and console close on Windows. A handler that cannot be
-/// installed never resolves, so a setup failure cannot stop the server.
+/// SIGTERM on Unix, and console close on Windows. SIGHUP is deliberately
+/// left alone so `nohup omp-deck serve &` keeps surviving a logout, and on
+/// Unix a signal the parent already set to `SIG_IGN` (a background job in a
+/// non-job-control shell ignores SIGINT) stays ignored instead of being
+/// replaced by a handler. A handler that cannot be installed never
+/// resolves, so a setup failure cannot stop the server.
 async fn stop_signal() {
     async fn or_pending<T, E>(installed: Result<T, E>) -> T {
         match installed {
@@ -44,16 +48,28 @@ async fn stop_signal() {
             Err(_) => std::future::pending().await,
         }
     }
-    let ctrl_c = async { or_pending(tokio::signal::ctrl_c().await).await };
+    // Read before any handler below is installed.
+    #[cfg(unix)]
+    let (watch_int, watch_term) = (
+        !ignored_at_startup(libc::SIGINT),
+        !ignored_at_startup(libc::SIGTERM),
+    );
+    #[cfg(not(unix))]
+    let watch_int = true;
+    let ctrl_c = async {
+        if !watch_int {
+            std::future::pending::<()>().await;
+        }
+        or_pending(tokio::signal::ctrl_c().await).await;
+    };
     #[cfg(unix)]
     let platform = async {
         use tokio::signal::unix::{SignalKind, signal};
-        let mut term = or_pending(signal(SignalKind::terminate())).await;
-        let mut hangup = or_pending(signal(SignalKind::hangup())).await;
-        tokio::select! {
-            _ = term.recv() => {}
-            _ = hangup.recv() => {}
+        if !watch_term {
+            std::future::pending::<()>().await;
         }
+        let mut term = or_pending(signal(SignalKind::terminate())).await;
+        term.recv().await;
     };
     #[cfg(windows)]
     let platform = async {
@@ -66,6 +82,17 @@ async fn stop_signal() {
         () = ctrl_c => {}
         () = platform => {}
     }
+}
+
+/// Whether `signal` was set to `SIG_IGN` by whoever started this process.
+#[cfg(unix)]
+fn ignored_at_startup(signal: libc::c_int) -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action makes sigaction a pure query that only
+    // writes the current disposition into `current`.
+    let rc = unsafe { libc::sigaction(signal, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: sigaction returned 0, so it initialised `current`.
+    rc == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
 }
 
 const REPO_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -264,10 +291,12 @@ async fn serve(
         () = stop_signal() => {
             // An ordinary stop (Ctrl+C, SIGTERM, closing the console) used
             // to kill the process without running destructors, leaving the
-            // listener file behind. Remove it, then exit as promptly as the
-            // signal would have: no successor, no waiting on open streams.
+            // listener file behind. Dropping `server` here cancels it without
+            // waiting on open streams; return a clean exit (a service
+            // manager treats SIGTERM followed by status 0 as a normal stop)
+            // and spawn no successor.
             drop(registration);
-            std::process::exit(130);
+            return Ok(());
         }
     }
     drop(registration);

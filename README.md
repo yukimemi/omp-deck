@@ -190,7 +190,7 @@ requests with `409` during a session switch and `404` if the ID no longer
 matches. Discovery does not query or require Collab.
 A running deck also registers its URL under `~/.omp-deck/listeners/` for opt-in local clients:
 one `<pid>-<random>.url` file per deck, holding a single `http://<host>:<port>` line.
-The deck removes its file when it stops normally (Ctrl+C, SIGTERM/SIGHUP, console close,
+The deck removes its file when it stops normally (Ctrl+C, SIGTERM, console close,
 or a self-update restart). A hard kill or crash can still leave one behind, so treat a file
 whose `<pid>` is no longer running, or whose URL does not answer, as stale.
 
