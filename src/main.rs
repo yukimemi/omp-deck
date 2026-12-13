@@ -6,9 +6,94 @@ use omp_deck::repos;
 use omp_deck::server::Launcher;
 use omp_deck::update::{self, RealUpdater};
 use omp_deck::{notify, now_ms, server, view};
+use std::future::IntoFuture;
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+
+fn register_listener(mut address: SocketAddr) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = dirs::home_dir()
+        .ok_or(std::io::ErrorKind::NotFound)?
+        .join(".omp-deck")
+        .join("listeners");
+    std::fs::create_dir_all(&dir)?;
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(&format!("{}-", std::process::id()))
+        .suffix(".url")
+        .tempfile_in(dir)?;
+    writeln!(file, "http://{address}")?;
+    Ok(file)
+}
+
+/// Resolves when the user asks the server to stop: Ctrl+C everywhere,
+/// SIGTERM on Unix, and console close on Windows. SIGHUP is deliberately
+/// left alone so `nohup omp-deck serve &` keeps surviving a logout, and on
+/// Unix a signal the parent already set to `SIG_IGN` (a background job in a
+/// non-job-control shell ignores SIGINT) stays ignored instead of being
+/// replaced by a handler. A handler that cannot be installed never
+/// resolves, so a setup failure cannot stop the server.
+async fn stop_signal() {
+    async fn or_pending<T, E>(installed: Result<T, E>) -> T {
+        match installed {
+            Ok(value) => value,
+            Err(_) => std::future::pending().await,
+        }
+    }
+    // Read before any handler below is installed.
+    #[cfg(unix)]
+    let (watch_int, watch_term) = (
+        !ignored_at_startup(libc::SIGINT),
+        !ignored_at_startup(libc::SIGTERM),
+    );
+    #[cfg(not(unix))]
+    let watch_int = true;
+    let ctrl_c = async {
+        if !watch_int {
+            std::future::pending::<()>().await;
+        }
+        or_pending(tokio::signal::ctrl_c().await).await;
+    };
+    #[cfg(unix)]
+    let platform = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        if !watch_term {
+            std::future::pending::<()>().await;
+        }
+        let mut term = or_pending(signal(SignalKind::terminate())).await;
+        term.recv().await;
+    };
+    #[cfg(windows)]
+    let platform = async {
+        let mut close = or_pending(tokio::signal::windows::ctrl_close()).await;
+        close.recv().await;
+    };
+    #[cfg(not(any(unix, windows)))]
+    let platform = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = platform => {}
+    }
+}
+
+/// Whether `signal` was set to `SIG_IGN` by whoever started this process.
+#[cfg(unix)]
+fn ignored_at_startup(signal: libc::c_int) -> bool {
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action makes sigaction a pure query that only
+    // writes the current disposition into `current`.
+    let rc = unsafe { libc::sigaction(signal, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: sigaction returned 0, so it initialised `current`.
+    rc == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
+}
 
 const REPO_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 const REMOTE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
@@ -178,6 +263,13 @@ async fn serve(
         .map_err(|e| format!("cannot bind {}: {e}", chosen.addr))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     println!("http://{local}/");
+    let registration = match register_listener(local) {
+        Ok(file) => Some(file),
+        Err(err) => {
+            eprintln!("omp-deck: cannot register local listener: {err}");
+            None
+        }
+    };
     if let Some(webhook) = &discord_webhook {
         tokio::spawn(notify::run(omp.clone(), webhook.clone()));
     }
@@ -189,12 +281,25 @@ async fn serve(
     // `axum::serve` return, which drops the `TcpListener` and frees the
     // port. Only after that does the successor get spawned -- spawning it
     // any earlier would race it for the port (see `update::spawn_successor`).
-    axum::serve(listener, router)
+    let server = axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             let _ = restart_rx.wait_for(|v| *v).await;
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .into_future();
+    tokio::select! {
+        result = server => result.map_err(|e| e.to_string())?,
+        () = stop_signal() => {
+            // An ordinary stop (Ctrl+C, SIGTERM, closing the console) used
+            // to kill the process without running destructors, leaving the
+            // listener file behind. Dropping `server` here cancels it without
+            // waiting on open streams; return a clean exit (a service
+            // manager treats SIGTERM followed by status 0 as a normal stop)
+            // and spawn no successor.
+            drop(registration);
+            return Ok(());
+        }
+    }
+    drop(registration);
     update::spawn_successor(
         &exe,
         local,

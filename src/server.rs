@@ -82,7 +82,7 @@ pub fn router_with_updater(
         .route("/api/models", get(api_models))
         .route("/api/sessions", post(api_start))
         .route("/api/sessions/{instance_id}", delete(api_stop))
-        .route("/api/direct", post(api_direct_start))
+        .route("/api/direct", get(api_direct_list).post(api_direct_start))
         .route("/api/direct/{id}/collab", post(api_direct_to_collab))
         .route(
             "/api/sessions/{instance_id}/direct",
@@ -373,10 +373,27 @@ async fn direct_markdown() -> impl IntoResponse {
     )
 }
 
+async fn api_direct_list(State(state): State<AppState>) -> Response {
+    let sessions: Vec<_> = state
+        .direct
+        .list()
+        .into_iter()
+        .filter(|session| session.alive && session.ready)
+        .filter_map(|session| Some(json!({ "id": session.id, "sessionId": session.session_id? })))
+        .collect();
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "version": 1, "sessions": sessions })),
+    )
+        .into_response()
+}
+
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct DirectCursor {
     #[serde(default)]
     after: u64,
+    session_id: Option<String>,
 }
 
 async fn api_direct_events(
@@ -384,9 +401,12 @@ async fn api_direct_events(
     Path(id): Path<String>,
     Query(cursor): Query<DirectCursor>,
 ) -> Response {
-    match state.direct.events(&id, cursor.after) {
-        Some(events) => Json(events).into_response(),
-        None => plain(StatusCode::NOT_FOUND, "no such Direct session"),
+    match state
+        .direct
+        .events_for(&id, cursor.after, cursor.session_id.as_deref())
+    {
+        Ok(events) => Json(events).into_response(),
+        Err(e) => direct_error(e),
     }
 }
 
@@ -403,9 +423,13 @@ fn direct_error(error: DirectError) -> Response {
 async fn api_direct_command(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(target): Query<DirectCursor>,
     Json(command): Json<serde_json::Value>,
 ) -> Response {
-    match state.direct.send(&id, command).await {
+    match state
+        .direct
+        .send_for(&id, command, target.session_id.as_deref())
+    {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => direct_error(e),
     }
@@ -1375,6 +1399,19 @@ mod tests {
         }
         assert_eq!(*omp.calls.lock(), vec!["direct"]);
         assert!(omp.starts.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_discovery_does_not_depend_on_collab() {
+        let omp = FakeOmp::new(Err("collab unavailable".into()));
+        let (status, headers, body) = get_path(&omp, "/api/direct").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({"version":1,"sessions":[]})
+        );
+        assert!(omp.calls.lock().is_empty());
     }
 
     #[tokio::test]
