@@ -27,7 +27,7 @@ toml = "1.2.3"
 dirs = "6"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
 parking_lot = "0.13.0"
