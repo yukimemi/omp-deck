@@ -151,8 +151,7 @@ fine; a `--config` path that does not exist is an error.
 roots = ['C:\Users\me\src', 'D:\ghq']
 
 [models]
-# Passed verbatim to `omp --model`, which fuzzy-matches. Empty: the model field
-# is hidden and omp's default is used.
+# Optional favorites, passed verbatim to `omp --model`.
 list = ["opus", "gpt-5.2"]
 ```
 
@@ -169,10 +168,15 @@ list is local-only). Starting a session on one first clones it with
 is reported instead of starting a session. The remote list is cached for ten
 minutes. Needs at least one configured root.
 
+New session lists favorites first, then `omp models --json` results grouped
+by provider. The list is cached for five minutes. **Refresh models** forces
+`omp models refresh --json` (`POST /api/models` with JSON `null`). If discovery
+fails, favorites and the last successful catalog remain available.
+
 API: `GET /api/repos` (`{repos: [{name, path, remote}], hint}`), `GET /api/models`,
 `POST /api/sessions` with `{"path": "...", "model": "..."}` (`model` optional).
 It answers `202` right away; an unknown path is `404`, a model that is not a
-configured candidate is `400`, and a failed launch is `502` with the error.
+favorite or cached catalog entry is `400`, and a failed launch is `502` with the error.
 
 Direct uses `POST /api/direct` with the same path, remote and model choices,
 or `{"resume":"<sessionId>"}` to resume a saved conversation in its recorded
@@ -301,7 +305,7 @@ The dashboard can also **start omp** on this machine, so anyone who can reach
 it can do that too. It is bounded: the server only spawns omp in a checkout it
 listed itself from the configured roots (anything else is `404`, the same
 principle as `/go/<id>`, which only accepts an id omp just reported), and only
-with a model named in the config (anything else is `400`; empty means omp's
+with a favorite or cached catalog model (anything else is `400`; empty means omp's
 default). Arguments are passed as an argument vector, never a shell string (on
 Windows through `cmd /c start`, with the quoting described above). There is
 still no authentication: the tailnet is the boundary. The request must be

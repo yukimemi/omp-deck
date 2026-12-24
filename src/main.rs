@@ -246,6 +246,7 @@ async fn serve(
             REMOTE_FAIL_TTL,
         ),
         models: config.models.list,
+        catalog: Default::default(),
         sessions_root: omp_deck::sessions::default_root(),
         home: dirs::home_dir(),
     });

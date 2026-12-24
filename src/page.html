@@ -78,7 +78,9 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
 <label>Connection <select id="ns-mode"><option value="collab">Collab (remote room)</option><option value="direct">Direct (local Web Chat)</option></select></label>
 <label>Repository <input type="search" id="ns-filter" placeholder="Filter by name or path" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter repositories by name or path"><select id="ns-repo" required></select></label>
 <label id="ns-resume-label" hidden>Resume a past session <select id="ns-resume"><option value="">(start new session)</option></select></label>
-<label id="ns-model-label" hidden>Model <select id="ns-model"><option value="">(omp default)</option></select></label>
+<label>Model <select id="ns-model" style="max-width:min(26em,80vw)"><option value="">(omp default)</option></select></label>
+<button type="button" id="ns-refresh">Refresh models</button>
+<span id="ns-model-status" role="status"></span>
 <button type="submit" id="ns-go" disabled>Start omp</button>
 <p id="ns-status" role="status"></p>
 </form>
@@ -156,7 +158,38 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   var repo = document.getElementById("ns-repo");
   var filter = document.getElementById("ns-filter");
   var model = document.getElementById("ns-model");
-  var modelLabel = document.getElementById("ns-model-label");
+  var refresh = document.getElementById("ns-refresh");
+  var modelStatus = document.getElementById("ns-model-status");
+  function loadModels(force) {
+    if (refresh.disabled) return;
+    refresh.disabled = true;
+    modelStatus.textContent = "Loading models…";
+    fetch("/api/models", force ? {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "null"
+    } : {}).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.json();
+    }).then(function (data) {
+      var selected = model.value, group;
+      model.replaceChildren(opt("", "(omp default)"));
+      data.models.forEach(function (m, i) {
+        var label = i < data.favorites ? "Favorites" : m.split("/", 1)[0];
+        if (!group || group.label !== label) {
+          group = document.createElement("optgroup");
+          group.label = label;
+          model.appendChild(group);
+        }
+        group.appendChild(opt(m, m));
+      });
+      model.value = selected;
+      if (model.selectedIndex < 0) model.selectedIndex = 0;
+      modelStatus.textContent = data.failed ? "Catalog unavailable; showing saved choices."
+        : selected !== model.value ? "Previous model unavailable. Check selection." : "";
+    }).catch(function () {
+      modelStatus.textContent = "Could not load models.";
+    }).finally(function () { refresh.disabled = false; });
+  }
+  refresh.addEventListener("click", function () { loadModels(true); });
   var resume = document.getElementById("ns-resume");
   var resumeLabel = document.getElementById("ns-resume-label");
   var mode = document.getElementById("ns-mode");
@@ -239,17 +272,12 @@ details#past-sessions summary { cursor: pointer; font-weight: 600; }
   box.addEventListener("toggle", function () {
     if (!box.open || loaded) return;
     loaded = true;
-    Promise.all([
-      fetch("/api/repos").then(function (r) { return r.json(); }),
-      fetch("/api/models").then(function (r) { return r.json(); })
-    ]).then(function (both) {
-      var repos = both[0].repos || [], models = both[1].models || [];
-      allRepos = repos;
+    loadModels(false);
+    fetch("/api/repos").then(function (r) { return r.json(); }).then(function (data) {
+      allRepos = data.repos || [];
       renderRepos();
-      models.forEach(function (m) { model.appendChild(opt(m, m)); });
-      modelLabel.hidden = models.length === 0;
-      if (both[0].pending) pollRepos(10);
-      if (repos.length === 0) say(both[0].hint || "No repositories found under the configured roots.", false);
+      if (data.pending) pollRepos(10);
+      if (!allRepos.length) say(data.hint || "No repositories found under the configured roots.", false);
     }).catch(function (e) { loaded = false; say("could not load choices: " + e, true); });
   });
   var directLaunches = 0;
