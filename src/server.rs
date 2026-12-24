@@ -28,14 +28,60 @@ type Shared = Arc<dyn Omp>;
 #[derive(Default)]
 pub struct Catalog {
     // Serialize discovery, but let launches read the last complete catalog.
-    discovery: tokio::sync::Mutex<Discovery>,
-    models: tokio::sync::RwLock<std::collections::BTreeSet<String>>,
+    discovery: tokio::sync::Mutex<()>,
+    snapshot: tokio::sync::RwLock<Snapshot>,
 }
 
 #[derive(Default)]
-struct Discovery {
+struct Snapshot {
+    models: std::collections::BTreeSet<String>,
     checked: Option<std::time::Instant>,
     failed: bool,
+}
+
+impl Snapshot {
+    fn fresh(&self) -> bool {
+        let ttl = if self.failed { 30 } else { 300 };
+        self.checked.is_some_and(|t| t.elapsed().as_secs() < ttl)
+    }
+}
+
+impl Catalog {
+    async fn load(
+        &self,
+        omp: &dyn Omp,
+        refresh: bool,
+    ) -> tokio::sync::RwLockReadGuard<'_, Snapshot> {
+        let _guard = if refresh {
+            self.discovery.lock().await
+        } else {
+            let snapshot = self.snapshot.read().await;
+            if snapshot.fresh() {
+                return snapshot;
+            }
+            match self.discovery.try_lock() {
+                Ok(guard) => guard,
+                Err(_) if snapshot.checked.is_some() => return snapshot,
+                Err(_) => {
+                    drop(snapshot);
+                    self.discovery.lock().await
+                }
+            }
+        };
+        if refresh || !self.snapshot.read().await.fresh() {
+            let result = omp
+                .models(refresh)
+                .await
+                .map(|models| models.into_iter().collect());
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.failed = result.is_err();
+            if let Ok(models) = result {
+                snapshot.models = models;
+            }
+            snapshot.checked = Some(std::time::Instant::now());
+        }
+        self.snapshot.read().await
+    }
 }
 
 pub struct Launcher {
@@ -169,24 +215,11 @@ async fn refresh_models(State(state): State<AppState>, Json(()): Json<()>) -> Re
 
 async fn model_choices(state: AppState, refresh: bool) -> Response {
     let l = state.launcher;
-    let mut cache = l.catalog.discovery.lock().await;
-    let ttl = if cache.failed { 30 } else { 300 };
-    if refresh || cache.checked.is_none_or(|t| t.elapsed().as_secs() >= ttl) {
-        match state.omp.models(refresh).await {
-            Ok(models) => {
-                let models = models.into_iter().collect();
-                *l.catalog.models.write().await = models;
-                cache.failed = false;
-            }
-            Err(_) => cache.failed = true,
-        }
-        cache.checked = Some(std::time::Instant::now());
-    }
-    let catalog = l.catalog.models.read().await;
+    let cache = l.catalog.load(state.omp.as_ref(), refresh).await;
     let models: Vec<_> = l
         .models
         .iter()
-        .chain(catalog.iter().filter(|m| !l.models.contains(m)))
+        .chain(cache.models.iter().filter(|m| !l.models.contains(m)))
         .collect();
     Json(json!({ "models": models, "favorites": l.models.len(), "failed": cache.failed }))
         .into_response()
@@ -223,6 +256,7 @@ impl IntoResponse for LaunchError {
 
 async fn launch_target(
     l: &Launcher,
+    omp: &dyn Omp,
     req: StartRequest,
 ) -> Result<(String, Option<String>), LaunchError> {
     // Only ever start omp in a checkout the scan itself just listed (or one
@@ -230,7 +264,10 @@ async fn launch_target(
     // the values passed on are ours, not the request's.
     let model = match req.model.as_deref() {
         None | Some("") => None,
-        Some(m) if l.models.iter().any(|c| c == m) || l.catalog.models.read().await.contains(m) => {
+        Some(m)
+            if l.models.iter().any(|c| c == m)
+                || l.catalog.load(omp, false).await.models.contains(m) =>
+        {
             Some(m.to_owned())
         }
         Some(_) => {
@@ -291,7 +328,7 @@ async fn api_start(
     State(l): State<Arc<Launcher>>,
     Json(req): Json<StartRequest>,
 ) -> Response {
-    let (cwd, model) = match launch_target(&l, req).await {
+    let (cwd, model) = match launch_target(&l, omp.as_ref(), req).await {
         Ok(target) => target,
         Err(error) => return error.into_response(),
     };
@@ -364,6 +401,7 @@ async fn api_direct_start(
     } else {
         match launch_target(
             &state.launcher,
+            state.omp.as_ref(),
             StartRequest {
                 path: req.path,
                 remote: req.remote,
@@ -1717,6 +1755,15 @@ mod tests {
         let (status, _) = post_session(&omp, &l, json!({ "model": "opus" })).await;
         assert!(status.is_client_error());
         assert!(omp.starts.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_launch_after_restart_does_not_require_reopening_the_picker() {
+        let (_t, l, path) = one_checkout();
+        let omp = fixture();
+        let (status, _) = post_session(&omp, &l, json!({"path": path, "model": "test/old"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(omp.starts.lock()[0].1.as_deref(), Some("test/old"));
     }
 
     #[tokio::test]
