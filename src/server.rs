@@ -27,16 +27,23 @@ type Shared = Arc<dyn Omp>;
 
 #[derive(Default)]
 pub struct Catalog {
+    // Serialize discovery, but let launches read the last complete catalog.
+    discovery: tokio::sync::Mutex<Discovery>,
+    models: tokio::sync::RwLock<std::collections::BTreeSet<String>>,
+}
+
+#[derive(Default)]
+struct Discovery {
     checked: Option<std::time::Instant>,
-    models: std::collections::BTreeSet<String>,
     failed: bool,
 }
+
 pub struct Launcher {
     pub repos: repos::Cache,
     /// GitHub repositories not checked out locally, and the clone flow.
     pub remote: remote::Remote,
     pub models: Vec<String>,
-    pub catalog: tokio::sync::Mutex<Catalog>,
+    pub catalog: Catalog,
     /// Root of `omp`'s own session log (`<dir>/sessions`), `None` if it could
     /// not be resolved -- then no repo ever has past sessions to offer.
     pub sessions_root: Option<PathBuf>,
@@ -162,22 +169,24 @@ async fn refresh_models(State(state): State<AppState>, Json(()): Json<()>) -> Re
 
 async fn model_choices(state: AppState, refresh: bool) -> Response {
     let l = state.launcher;
-    let mut cache = l.catalog.lock().await;
+    let mut cache = l.catalog.discovery.lock().await;
     let ttl = if cache.failed { 30 } else { 300 };
     if refresh || cache.checked.is_none_or(|t| t.elapsed().as_secs() >= ttl) {
         match state.omp.models(refresh).await {
             Ok(models) => {
-                cache.models = models.into_iter().collect();
+                let models = models.into_iter().collect();
+                *l.catalog.models.write().await = models;
                 cache.failed = false;
             }
             Err(_) => cache.failed = true,
         }
         cache.checked = Some(std::time::Instant::now());
     }
+    let catalog = l.catalog.models.read().await;
     let models: Vec<_> = l
         .models
         .iter()
-        .chain(cache.models.iter().filter(|m| !l.models.contains(m)))
+        .chain(catalog.iter().filter(|m| !l.models.contains(m)))
         .collect();
     Json(json!({ "models": models, "favorites": l.models.len(), "failed": cache.failed }))
         .into_response()
@@ -221,7 +230,7 @@ async fn launch_target(
     // the values passed on are ours, not the request's.
     let model = match req.model.as_deref() {
         None | Some("") => None,
-        Some(m) if l.models.iter().any(|c| c == m) || l.catalog.lock().await.models.contains(m) => {
+        Some(m) if l.models.iter().any(|c| c == m) || l.catalog.models.read().await.contains(m) => {
             Some(m.to_owned())
         }
         Some(_) => {
@@ -943,6 +952,7 @@ mod tests {
     #[async_trait]
     impl Omp for FakeOmp {
         async fn models(&self, refresh: bool) -> Result<Vec<String>, OmpError> {
+            self.hosts.as_ref().map_err(|_| OmpError::Timeout)?;
             Ok(vec![if refresh { "test/new" } else { "test/old" }.into()])
         }
         async fn list(&self) -> Result<Vec<Host>, OmpError> {
@@ -1707,6 +1717,49 @@ mod tests {
         let (status, _) = post_session(&omp, &l, json!({ "model": "opus" })).await;
         assert!(status.is_client_error());
         assert!(omp.starts.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_replaces_launch_choices_and_failure_preserves_them() {
+        let (_t, l, path) = one_checkout();
+        let omp = fixture();
+        let request = |omp: Arc<FakeOmp>, refresh: bool| {
+            let req = if refresh {
+                Request::post("/api/models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("null"))
+            } else {
+                Request::get("/api/models").body(Body::empty())
+            };
+            call(router(omp, l.clone()), req.unwrap())
+        };
+        let offline = FakeOmp::new(Err("offline".into()));
+        for (source, refresh, expected, failed) in [
+            (omp.clone(), false, "test/old", false),
+            (omp.clone(), true, "test/new", false),
+            (offline.clone(), false, "test/new", false),
+            (offline, true, "test/new", true),
+        ] {
+            let (status, body) = request(source, refresh).await;
+            assert_eq!(status, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["models"], json!(["opus", "gpt-5.2", expected]));
+            assert_eq!(v["failed"], failed);
+        }
+
+        let _refresh = l.catalog.discovery.lock().await;
+        for (model, status) in [
+            ("test/new", StatusCode::ACCEPTED),
+            ("test/old", StatusCode::BAD_REQUEST),
+            ("test/missing", StatusCode::BAD_REQUEST),
+        ] {
+            let start = post_session(&omp, &l, json!({"path": path, "model": model}));
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), start)
+                .await
+                .expect("launch must not wait for model discovery");
+            assert_eq!(result.0, status);
+        }
+        assert_eq!(omp.starts.lock()[0].1.as_deref(), Some("test/new"));
     }
 
     #[tokio::test]
