@@ -48,6 +48,7 @@ impl std::error::Error for OmpError {}
 /// Access to the `omp` CLI, injectable so handlers can be tested with a fake.
 #[async_trait]
 pub trait Omp: Send + Sync {
+    async fn models(&self, refresh: bool) -> Result<Vec<String>, OmpError>;
     /// `omp collab list --json`.
     async fn list(&self) -> Result<Vec<Host>, OmpError>;
     /// `omp collab link <instanceId> --json [--view]`; returns the secret URL.
@@ -243,6 +244,32 @@ impl RealOmp {
 
 #[async_trait]
 impl Omp for RealOmp {
+    async fn models(&self, refresh: bool) -> Result<Vec<String>, OmpError> {
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            models: Vec<Entry>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            provider: String,
+            id: String,
+        }
+        let action = if refresh { "refresh" } else { "ls" };
+        let output = self.run(&["models", action, "--json"]).await?;
+        let catalog: Catalog =
+            serde_json::from_str(&output).map_err(|e| OmpError::Parse(e.to_string()))?;
+        Ok(catalog
+            .models
+            .into_iter()
+            .filter(|m| {
+                !m.provider.is_empty()
+                    && !m.provider.starts_with('-')
+                    && !m.provider.contains('/')
+                    && !m.id.is_empty()
+            })
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect())
+    }
     async fn list(&self) -> Result<Vec<Host>, OmpError> {
         let out = self.run(&["collab", "list", "--json"]).await?;
         parse_hosts(&out).map_err(|e| OmpError::Parse(e.to_string()))

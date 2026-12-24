@@ -25,14 +25,71 @@ use tokio::sync::watch;
 
 type Shared = Arc<dyn Omp>;
 
-/// What "new session" may offer: the scanned checkouts, the configured model
-/// candidates, and where to look for a checkout's past sessions. Nothing
-/// outside these is ever handed to `omp`.
+#[derive(Default)]
+pub struct Catalog {
+    // Serialize discovery, but let launches read the last complete catalog.
+    discovery: tokio::sync::Mutex<()>,
+    snapshot: tokio::sync::RwLock<Snapshot>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    models: std::collections::BTreeSet<String>,
+    checked: Option<std::time::Instant>,
+    failed: bool,
+}
+
+impl Snapshot {
+    fn fresh(&self) -> bool {
+        let ttl = if self.failed { 30 } else { 300 };
+        self.checked.is_some_and(|t| t.elapsed().as_secs() < ttl)
+    }
+}
+
+impl Catalog {
+    async fn load(
+        &self,
+        omp: &dyn Omp,
+        refresh: bool,
+    ) -> tokio::sync::RwLockReadGuard<'_, Snapshot> {
+        let _guard = if refresh {
+            self.discovery.lock().await
+        } else {
+            let snapshot = self.snapshot.read().await;
+            if snapshot.fresh() {
+                return snapshot;
+            }
+            match self.discovery.try_lock() {
+                Ok(guard) => guard,
+                Err(_) if snapshot.checked.is_some() => return snapshot,
+                Err(_) => {
+                    drop(snapshot);
+                    self.discovery.lock().await
+                }
+            }
+        };
+        if refresh || !self.snapshot.read().await.fresh() {
+            let result = omp
+                .models(refresh)
+                .await
+                .map(|models| models.into_iter().collect());
+            let mut snapshot = self.snapshot.write().await;
+            snapshot.failed = result.is_err();
+            if let Ok(models) = result {
+                snapshot.models = models;
+            }
+            snapshot.checked = Some(std::time::Instant::now());
+        }
+        self.snapshot.read().await
+    }
+}
+
 pub struct Launcher {
     pub repos: repos::Cache,
     /// GitHub repositories not checked out locally, and the clone flow.
     pub remote: remote::Remote,
     pub models: Vec<String>,
+    pub catalog: Catalog,
     /// Root of `omp`'s own session log (`<dir>/sessions`), `None` if it could
     /// not be resolved -- then no repo ever has past sessions to offer.
     pub sessions_root: Option<PathBuf>,
@@ -79,7 +136,7 @@ pub fn router_with_updater(
         .route("/", get(index))
         .route("/api/hosts", get(api_hosts))
         .route("/api/repos", get(api_repos))
-        .route("/api/models", get(api_models))
+        .route("/api/models", get(api_models).post(refresh_models))
         .route("/api/sessions", post(api_start))
         .route("/api/sessions/{instance_id}", delete(api_stop))
         .route("/api/direct", get(api_direct_list).post(api_direct_start))
@@ -148,8 +205,24 @@ async fn api_repos(State(l): State<Arc<Launcher>>) -> Response {
     Json(json!({ "repos": repos, "hint": hint, "pending": pending })).into_response()
 }
 
-async fn api_models(State(l): State<Arc<Launcher>>) -> Response {
-    Json(json!({ "models": l.models })).into_response()
+async fn api_models(State(state): State<AppState>) -> Response {
+    model_choices(state, false).await
+}
+
+async fn refresh_models(State(state): State<AppState>, Json(()): Json<()>) -> Response {
+    model_choices(state, true).await
+}
+
+async fn model_choices(state: AppState, refresh: bool) -> Response {
+    let l = state.launcher;
+    let cache = l.catalog.load(state.omp.as_ref(), refresh).await;
+    let models: Vec<_> = l
+        .models
+        .iter()
+        .chain(cache.models.iter().filter(|m| !l.models.contains(m)))
+        .collect();
+    Json(json!({ "models": models, "favorites": l.models.len(), "failed": cache.failed }))
+        .into_response()
 }
 
 #[derive(serde::Deserialize)]
@@ -183,22 +256,26 @@ impl IntoResponse for LaunchError {
 
 async fn launch_target(
     l: &Launcher,
+    omp: &dyn Omp,
     req: StartRequest,
 ) -> Result<(String, Option<String>), LaunchError> {
     // Only ever start omp in a checkout the scan itself just listed (or one
-    // cloned from a repository gh just listed), with a model the config names;
+    // cloned from a repository gh just listed), with a favorite or catalog model;
     // the values passed on are ours, not the request's.
     let model = match req.model.as_deref() {
         None | Some("") => None,
-        Some(m) => match l.models.iter().find(|c| c.as_str() == m) {
-            Some(c) => Some(c.clone()),
-            None => {
-                return Err(LaunchError::Invalid(
-                    StatusCode::BAD_REQUEST,
-                    "not a configured model",
-                ));
-            }
-        },
+        Some(m)
+            if l.models.iter().any(|c| c == m)
+                || l.catalog.load(omp, false).await.models.contains(m) =>
+        {
+            Some(m.to_owned())
+        }
+        Some(_) => {
+            return Err(LaunchError::Invalid(
+                StatusCode::BAD_REQUEST,
+                "unknown model",
+            ));
+        }
     };
     let cwd = match (req.path, req.remote) {
         (Some(path), None) => {
@@ -251,7 +328,7 @@ async fn api_start(
     State(l): State<Arc<Launcher>>,
     Json(req): Json<StartRequest>,
 ) -> Response {
-    let (cwd, model) = match launch_target(&l, req).await {
+    let (cwd, model) = match launch_target(&l, omp.as_ref(), req).await {
         Ok(target) => target,
         Err(error) => return error.into_response(),
     };
@@ -324,6 +401,7 @@ async fn api_direct_start(
     } else {
         match launch_target(
             &state.launcher,
+            state.omp.as_ref(),
             StartRequest {
                 path: req.path,
                 remote: req.remote,
@@ -911,6 +989,10 @@ mod tests {
 
     #[async_trait]
     impl Omp for FakeOmp {
+        async fn models(&self, refresh: bool) -> Result<Vec<String>, OmpError> {
+            self.hosts.as_ref().map_err(|_| OmpError::Timeout)?;
+            Ok(vec![if refresh { "test/new" } else { "test/old" }.into()])
+        }
         async fn list(&self) -> Result<Vec<Host>, OmpError> {
             self.hosts.clone().map_err(|stderr| OmpError::Exit {
                 code: Some(1),
@@ -1035,6 +1117,7 @@ mod tests {
             repos: repos::Cache::new(roots, std::time::Duration::from_secs(30)),
             remote: no_remote(),
             models: models.iter().map(|m| m.to_string()).collect(),
+            catalog: Default::default(),
             sessions_root: None,
             home: None,
         })
@@ -1051,6 +1134,7 @@ mod tests {
             repos: repos::Cache::new(roots, std::time::Duration::from_secs(30)),
             remote: no_remote(),
             models: Vec::new(),
+            catalog: Default::default(),
             sessions_root: Some(sessions_root),
             home: Some(home),
         })
@@ -1542,6 +1626,7 @@ mod tests {
             repos: repos::Cache::new(vec![root.to_path_buf()], std::time::Duration::from_secs(30)),
             remote: remote_of(gh),
             models: Vec::new(),
+            catalog: Default::default(),
             sessions_root: None,
             home: None,
         })
@@ -1673,6 +1758,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_launch_after_restart_does_not_require_reopening_the_picker() {
+        let (_t, l, path) = one_checkout();
+        let omp = fixture();
+        let (status, _) = post_session(&omp, &l, json!({"path": path, "model": "test/old"})).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(omp.starts.lock()[0].1.as_deref(), Some("test/old"));
+    }
+
+    #[tokio::test]
+    async fn catalog_refresh_replaces_launch_choices_and_failure_preserves_them() {
+        let (_t, l, path) = one_checkout();
+        let omp = fixture();
+        let request = |omp: Arc<FakeOmp>, refresh: bool| {
+            let req = if refresh {
+                Request::post("/api/models")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("null"))
+            } else {
+                Request::get("/api/models").body(Body::empty())
+            };
+            call(router(omp, l.clone()), req.unwrap())
+        };
+        let offline = FakeOmp::new(Err("offline".into()));
+        for (source, refresh, expected, failed) in [
+            (omp.clone(), false, "test/old", false),
+            (omp.clone(), true, "test/new", false),
+            (offline.clone(), false, "test/new", false),
+            (offline, true, "test/new", true),
+        ] {
+            let (status, body) = request(source, refresh).await;
+            assert_eq!(status, StatusCode::OK);
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(v["models"], json!(["opus", "gpt-5.2", expected]));
+            assert_eq!(v["failed"], failed);
+        }
+
+        l.catalog.snapshot.write().await.checked =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(301));
+        let _refresh = l.catalog.discovery.lock().await;
+        for (model, status) in [
+            ("test/new", StatusCode::ACCEPTED),
+            ("test/old", StatusCode::BAD_REQUEST),
+            ("test/missing", StatusCode::BAD_REQUEST),
+        ] {
+            let start = post_session(&omp, &l, json!({"path": path, "model": model}));
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), start)
+                .await
+                .expect("launch must not wait for model discovery");
+            assert_eq!(result.0, status);
+        }
+        assert_eq!(omp.starts.lock()[0].1.as_deref(), Some("test/new"));
+    }
+
+    #[tokio::test]
     async fn repos_and_models_endpoints() {
         let (_t, l, path) = one_checkout();
         let omp = fixture();
@@ -1685,13 +1824,16 @@ mod tests {
         assert_eq!(v["repos"][0]["path"], path.as_str());
         assert!(v["hint"].is_null());
         let v = get(router(omp.clone(), l.clone()), "/api/models").await;
-        assert_eq!(v["models"], json!(["opus", "gpt-5.2"]));
-        // Unconfigured: empty picker with a hint, no models.
+        assert_eq!(v["models"], json!(["opus", "gpt-5.2", "test/old"]));
+        assert_eq!(v["favorites"], 2);
         let bare = || router(omp.clone(), launcher(Vec::new(), &[]));
         let v = get(bare(), "/api/repos").await;
         assert_eq!(v["repos"], json!([]));
         assert!(v["hint"].as_str().unwrap().contains("roots"));
-        assert_eq!(get(bare(), "/api/models").await["models"], json!([]));
+        assert_eq!(
+            get(bare(), "/api/models").await["models"],
+            json!(["test/old"])
+        );
     }
 
     /// Percent-encodes a path the way `encodeURIComponent` does for the one

@@ -257,6 +257,9 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Omp for FakeOmp {
+        async fn models(&self, _: bool) -> Result<Vec<String>, crate::omp::OmpError> {
+            unreachable!()
+        }
         async fn list(&self) -> Result<Vec<Host>, crate::omp::OmpError> {
             Ok(self.hosts.clone())
         }
