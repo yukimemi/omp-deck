@@ -1794,6 +1794,8 @@ mod tests {
             assert_eq!(v["failed"], failed);
         }
 
+        l.catalog.snapshot.write().await.checked =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(301));
         let _refresh = l.catalog.discovery.lock().await;
         for (model, status) in [
             ("test/new", StatusCode::ACCEPTED),
