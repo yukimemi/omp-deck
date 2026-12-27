@@ -567,6 +567,9 @@ async fn api_direct_close(
         Ok(target) => target,
         Err(error) => return direct_error(error),
     };
+    if let Err(e) = state.direct.confirm(&id, target).await {
+        return direct_error(e);
+    }
     match state.direct.close_for(&id, target).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => direct_error(e),
@@ -690,10 +693,14 @@ async fn api_direct_to_collab(
     Path(id): Path<String>,
     Query(query): Query<DirectCursor>,
 ) -> Response {
-    let target = match query
-        .target()
-        .and_then(|target| state.direct.prepare_switch_for(&id, target))
-    {
+    let guard = match query.target() {
+        Ok(target) => target,
+        Err(e) => return direct_error(e),
+    };
+    if let Err(e) = state.direct.confirm(&id, guard).await {
+        return direct_error(e);
+    }
+    let target = match state.direct.prepare_switch_for(&id, guard) {
         Ok(target) => target,
         Err(e) => return direct_error(e),
     };

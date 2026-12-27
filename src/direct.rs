@@ -18,7 +18,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
@@ -175,6 +175,9 @@ struct SessionState {
     error: Option<String>,
     activity: Activity,
     generation: u64,
+    identity_generation: u64,
+    pin_needs_confirmation: bool,
+    fence: Option<(String, oneshot::Sender<bool>)>,
     /// Set once the session is being handed to a collab process; refuses
     /// further commands so nothing starts between the idle check and close.
     switching: bool,
@@ -241,6 +244,7 @@ struct QueuedCommand {
     bytes: Vec<u8>,
     id: Option<String>,
     kind: String,
+    fence_only: bool,
     bound: Option<(u64, bool)>,
     receipt: Option<oneshot::Sender<DispatchResult>>,
     _budget: OwnedSemaphorePermit,
@@ -291,6 +295,9 @@ impl DirectSessions {
             error: None,
             activity: Activity::default(),
             generation: 1,
+            identity_generation: 1,
+            pin_needs_confirmation: false,
+            fence: None,
             switching: false,
             pending_commands: vec![PendingCommand {
                 kind: "get_state".into(),
@@ -465,11 +472,33 @@ impl DirectSessions {
         Ok(())
     }
 
+    pub(crate) async fn confirm(&self, id: &str, target: Target<'_>) -> DispatchResult {
+        if matches!(target, Target::Pinned(..)) {
+            let receipt = self
+                .enqueue_rpc(id, json!({"type":"get_state"}), target, true)?
+                .expect("pinned requests have a dispatch receipt");
+            return receipt.await.map_err(|_| {
+                DirectError::Unavailable("RPC identity check was interrupted".into())
+            })?;
+        }
+        Ok(())
+    }
+
     fn enqueue(
+        &self,
+        id: &str,
+        command: Value,
+        target: Target<'_>,
+    ) -> Result<Option<oneshot::Receiver<DispatchResult>>, DirectError> {
+        self.enqueue_rpc(id, command, target, false)
+    }
+
+    fn enqueue_rpc(
         &self,
         id: &str,
         mut command: Value,
         target: Target<'_>,
+        fence_only: bool,
     ) -> Result<Option<oneshot::Receiver<DispatchResult>>, DirectError> {
         let session = self.get(id)?;
         validate_command(&command)?;
@@ -526,6 +555,7 @@ impl DirectSessions {
             return Err(DirectError::Unavailable("RPC command queue is full".into()));
         }
         if !is_dialog
+            && !fence_only
             && state
                 .pending_commands
                 .iter()
@@ -537,7 +567,7 @@ impl DirectSessions {
         }
         let bound = match target {
             Target::Any => None,
-            Target::Session(_) => Some((state.generation, false)),
+            Target::Session(_) => Some((state.identity_generation, false)),
             Target::Pinned(_, generation) => Some((generation, true)),
         };
         let (receipt, completion) = if bound.is_some() {
@@ -552,6 +582,7 @@ impl DirectSessions {
                 bytes,
                 id: command_id.map(str::to_owned),
                 kind: kind.to_owned(),
+                fence_only,
                 bound,
                 receipt,
                 _budget: budget,
@@ -566,14 +597,14 @@ impl DirectSessions {
             })?;
         if is_dialog {
             state.dialog_writes += 1;
-            state.bound_dialog_writes += usize::from(completion.is_some());
-        } else {
+            state.bound_dialog_writes += usize::from(matches!(target, Target::Pinned(..)));
+        } else if !fence_only {
             state.pending_commands.push(PendingCommand {
                 kind: kind.to_owned(),
                 id: command_id.map(str::to_owned),
                 acknowledged: false,
                 prompt_finished: false,
-                bound: completion.is_some(),
+                bound: matches!(target, Target::Pinned(..)),
                 transition,
                 dispatched: None,
             });
@@ -1178,7 +1209,14 @@ impl SessionState {
                 id
             }
         };
-        if self.switching || self.changing() {
+        let pinned = matches!(target, Target::Pinned(..));
+        if self.switching
+            || (pinned && self.pin_needs_confirmation)
+            || self
+                .pending_commands
+                .iter()
+                .any(|pending| pending.transition && (pinned || changes_context(&pending.kind)))
+        {
             return Err(DirectError::Busy("Direct conversation is changing".into()));
         }
         if self.activity.session_id.as_deref() != Some(expected) {
@@ -1193,14 +1231,9 @@ impl SessionState {
             .any(|pending| pending.transition)
     }
 
-    fn opaque_transition_active(&self) -> bool {
-        self.pending_commands.iter().any(|pending| {
-            pending.transition && pending.dispatched.is_some() && !changes_context(&pending.kind)
-        })
-    }
-
     fn replay_generation(&self) -> Option<u64> {
-        (self.activity.session_id.is_some()
+        (!self.pin_needs_confirmation
+            && self.activity.session_id.is_some()
             && !self
                 .pending_commands
                 .iter()
@@ -1211,6 +1244,7 @@ impl SessionState {
     fn apply_activity(&mut self, frame: &Value) {
         if self.activity.apply(frame) {
             self.generation += 1;
+            self.identity_generation += 1;
         }
     }
 
@@ -1223,12 +1257,13 @@ impl SessionState {
         self.activity.session_id = None;
         self.activity.session_name = None;
         self.generation += 1;
+        self.identity_generation += 1;
     }
 
     fn discard(&mut self, command: &QueuedCommand) {
         if command.is_dialog() {
-            self.finish_dialog_write(command.bound.is_some());
-        } else {
+            self.finish_dialog_write(matches!(command.bound, Some((_, true))));
+        } else if !command.fence_only {
             self.pending_commands
                 .retain(|pending| !command.matches(pending));
         }
@@ -1243,7 +1278,21 @@ impl SessionState {
         tracked: Option<&Value>,
     ) -> Result<(), String> {
         let generation = self.replay_generation();
-        let opaque_transition = self.opaque_transition_active();
+        let fence = response.is_some_and(|response| {
+            response.command == "get_state"
+                && self
+                    .fence
+                    .as_ref()
+                    .is_some_and(|(id, _)| response.id.as_ref() == Some(id))
+        });
+        if fence {
+            let (_, reply) = self.fence.take().expect("matched fence response");
+            if let Some(tracked) = tracked {
+                self.apply_activity(tracked);
+            }
+            let _ = reply.send(tracked.is_some_and(|frame| frame["data"].is_object()));
+            return Ok(());
+        }
         let result = tracked.filter(|frame| frame["type"] == "prompt_result");
         // Delayed replies belong to the conversation that dispatched the command.
         let owner = if let Some(response) = response {
@@ -1270,6 +1319,10 @@ impl SessionState {
                 || response.is_some_and(|response| changes_context(&response.command)))
         {
             self.apply_activity(tracked);
+            if !self.changing() && tracked["command"] == "get_state" && tracked["data"].is_object()
+            {
+                self.pin_needs_confirmation = false;
+            }
         }
         if let Some(result) = result {
             self.prompt_result(result["id"].as_str());
@@ -1284,10 +1337,6 @@ impl SessionState {
                 tracked.and_then(|value| flag(&value["data"], "agentInvoked")),
             );
         }
-        if opaque_transition && !self.opaque_transition_active() {
-            // Only an identity observation after the slash command settles is authoritative.
-            self.forget_conversation();
-        }
         let visible = generation
             .filter(|&generation| self.generation == generation && owner == Some(generation));
         self.replay.record(frame, dialog_id, update, visible)
@@ -1295,7 +1344,12 @@ impl SessionState {
 
     fn check_write(&self, command: &QueuedCommand) -> Result<(), DirectError> {
         if let Some((generation, pinned)) = command.bound {
-            if self.generation != generation {
+            let active_generation = if pinned {
+                self.generation
+            } else {
+                self.identity_generation
+            };
+            if active_generation != generation {
                 return Err(if pinned {
                     DirectError::ConversationChanged
                 } else {
@@ -1397,7 +1451,7 @@ impl Activity {
 }
 
 async fn read_stdout(
-    stdout: ChildStdout,
+    stdout: impl AsyncRead + Unpin,
     state: Arc<Mutex<SessionState>>,
     ready_tx: oneshot::Sender<bool>,
     probe: Arc<Notify>,
@@ -1521,7 +1575,10 @@ async fn read_stdout(
                 received_response.as_ref(),
                 tracked.as_ref(),
             )?;
-            if was_changing && !state.changing() && state.activity.session_id.is_none() {
+            if was_changing
+                && !state.changing()
+                && (state.activity.session_id.is_none() || state.pin_needs_confirmation)
+            {
                 probe.notify_one();
             }
             if let Some(error) = startup_error {
@@ -1586,14 +1643,14 @@ async fn write_stdin(
             tokio::select! {
                 command = commands.recv() => {
                     let Some(mut command) = command else { break };
-                    write_command(&mut stdin, &state, &close, &mut command).await?;
+                    dispatch_command(&mut stdin, &state, &close, &mut command).await?;
                 }
                 _ = probe.notified() => {
                     let id = format!("deck-probe-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
                     let bytes = encode_command(&json!({"type":"get_state","id":id})).map_err(|error| error.to_string())?;
                     {
                         let mut state = state.lock().unwrap();
-                        if state.activity.session_id.is_some() {
+                        if state.activity.session_id.is_some() && !state.pin_needs_confirmation {
                             continue;
                         }
                         let generation = state.generation;
@@ -1609,6 +1666,78 @@ async fn write_stdin(
         }
     }
     Ok(())
+}
+
+async fn dispatch_command(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    state: &Mutex<SessionState>,
+    close: &watch::Receiver<bool>,
+    command: &mut QueuedCommand,
+) -> Result<(), String> {
+    if matches!(command.bound, Some((_, true))) && !command.is_dialog() {
+        // A generation check alone can miss a switch already buffered on stdout.
+        // Wait for omp's correlated state reply before releasing any payload bytes.
+        let result = confirm_child(stdin, state, close, command).await?;
+        if result.is_err() || command.fence_only {
+            state.lock().unwrap().discard(command);
+            if let Some(receipt) = command.receipt.take() {
+                let _ = receipt.send(result);
+            }
+            return Ok(());
+        }
+    }
+    // Dialog replies use omp's exact request ID for admission. A state command
+    // could be queued behind the very dialog the reply needs to unblock.
+    write_command(stdin, state, close, command).await?;
+    Ok(())
+}
+
+async fn confirm_child(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    state: &Mutex<SessionState>,
+    close: &watch::Receiver<bool>,
+    command: &QueuedCommand,
+) -> Result<DispatchResult, String> {
+    let id = format!(
+        "deck-fence-{}-{}",
+        *ID_PREFIX,
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let bytes =
+        encode_command(&json!({"type":"get_state","id":id})).map_err(|error| error.to_string())?;
+    let (reply, observed) = oneshot::channel();
+    {
+        let mut state = state.lock().unwrap();
+        if *close.borrow() {
+            return Ok(Err(DirectError::Unavailable("RPC child is closing".into())));
+        }
+        if let Err(error) = state.check_write(command) {
+            return Ok(Err(error));
+        }
+        state.fence = Some((id, reply));
+    }
+    stdin
+        .write_all(&bytes)
+        .await
+        .map_err(|error| format!("RPC identity check write failed: {error}"))?;
+    let confirmed = matches!(
+        timeout(Duration::from_secs(5), observed).await,
+        Ok(Ok(true))
+    );
+    let mut state = state.lock().unwrap();
+    state.fence = None;
+    let result = state.check_write(command).and_then(|()| {
+        if !confirmed {
+            Err(DirectError::Busy(
+                "Could not confirm the active omp conversation".into(),
+            ))
+        } else if *close.borrow() {
+            Err(DirectError::Unavailable("RPC child is closing".into()))
+        } else {
+            Ok(())
+        }
+    });
+    Ok(result)
 }
 
 async fn write_command(
@@ -1660,7 +1789,7 @@ async fn write_command(
                                 return Poll::Ready(Err(io::Error::other(error)));
                             }
                         }
-                        state.finish_dialog_write(command.bound.is_some());
+                        state.finish_dialog_write(matches!(command.bound, Some((_, true))));
                     } else {
                         let generation = state.generation;
                         let transitioning = state
@@ -1682,7 +1811,8 @@ async fn write_command(
                                 generation
                             });
                             if opaque_switch {
-                                state.forget_conversation();
+                                state.generation += 1;
+                                state.pin_needs_confirmation = true;
                             }
                         }
                     }
@@ -2297,6 +2427,9 @@ pub(crate) mod tests {
             error: None,
             activity: Activity::default(),
             generation: 1,
+            identity_generation: 1,
+            pin_needs_confirmation: false,
+            fence: None,
             switching: false,
             pending_commands: Vec::new(),
             dialog_writes: 0,
@@ -2472,6 +2605,156 @@ pub(crate) mod tests {
             sessions.enqueue("deck", json!({"type":"new_session"}), Target::Any),
             Err(DirectError::Busy(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn pinned_dispatch_waits_for_omp_before_sending_attachment_bytes() {
+        for changed in [false, true] {
+            let sessions = DirectSessions::default();
+            let mut commands = idle_session(&sessions, "deck", Some("original"), false);
+            let generation = sessions.pin("deck", "original").unwrap();
+            let receipt = sessions.enqueue(
+                "deck",
+                json!({"type":"prompt","message":"attached","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}),
+                Target::Pinned("original", generation),
+            ).unwrap().unwrap();
+            let session = sessions.get("deck").unwrap();
+            let (mut deck_stdin, child_stdin) = tokio::io::duplex(1024);
+            let (mut child_stdout, deck_stdout) = tokio::io::duplex(1024);
+            let close = session.close.subscribe();
+            let mut command = commands.try_recv().unwrap();
+
+            if changed {
+                // The identity notification is already on stdout, but the
+                // deck reader will not run until the writer sends its fence.
+                child_stdout
+                    .write_all(
+                        b"{\"type\":\"session_info_update\",\"sessionId\":\"replacement\"}\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+            let dispatch = async {
+                dispatch_command(&mut deck_stdin, &session.state, &close, &mut command)
+                    .await
+                    .unwrap();
+                drop(deck_stdin);
+            };
+            let child = async {
+                let mut lines = BufReader::new(child_stdin).lines();
+                let first: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(first["type"], "get_state");
+                assert!(first.get("images").is_none());
+
+                let reader = tokio::spawn(read_stdout(
+                    deck_stdout,
+                    Arc::clone(&session.state),
+                    oneshot::channel().0,
+                    Arc::new(Notify::new()),
+                ));
+                let active = if changed { "replacement" } else { "original" };
+                let mut response = json!({"type":"response","command":"get_state","id":first["id"],"success":true,"data":{"sessionId":active}}).to_string();
+                response.push('\n');
+                child_stdout.write_all(response.as_bytes()).await.unwrap();
+                let payload = lines.next_line().await.unwrap();
+                if changed {
+                    assert!(payload.is_none());
+                } else {
+                    let payload: Value = serde_json::from_str(&payload.unwrap()).unwrap();
+                    assert_eq!(payload["images"][0]["data"], "AAAA");
+                }
+                drop(child_stdout);
+                reader.await.unwrap().unwrap();
+            };
+            timeout(Duration::from_secs(2), async {
+                tokio::join!(dispatch, child);
+            })
+            .await
+            .unwrap();
+            let result = receipt.await.unwrap();
+            if changed {
+                assert!(matches!(result, Err(DirectError::ConversationChanged)));
+                assert!(!sessions.list()[0].busy);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_session_clients_keep_streaming_and_sending_during_slash_prompts() {
+        for slash_target in [Target::Any, Target::Session("original")] {
+            let sessions = DirectSessions::default();
+            let mut commands = idle_session(&sessions, "deck", Some("original"), false);
+            let generation = sessions.pin("deck", "original").unwrap();
+            let pinned = Target::Pinned("original", generation);
+            let legacy = Target::Session("original");
+            let mut written = Vec::new();
+            let session = sessions.get("deck").unwrap();
+            let close = session.close.subscribe();
+            let receipt = sessions
+                .enqueue(
+                    "deck",
+                    json!({"type":"prompt","id":"skill","message":"/skill:example"}),
+                    slash_target,
+                )
+                .unwrap();
+            assert!(sessions.events_for("deck", 0, legacy).is_ok());
+            assert!(matches!(
+                sessions.events_for("deck", 0, pinned),
+                Err(DirectError::Busy(_))
+            ));
+            dispatch_command(
+                &mut written,
+                &session.state,
+                &close,
+                &mut commands.try_recv().unwrap(),
+            )
+            .await
+            .unwrap();
+            if let Some(receipt) = receipt {
+                receipt.await.unwrap().unwrap();
+            }
+
+            let notice = json!({"type":"notice","message":"skill output"});
+            session
+                .state
+                .lock()
+                .unwrap()
+                .record_incoming(frame(notice.clone()), None, None, None, None)
+                .unwrap();
+            let events = sessions.events_for("deck", 0, legacy).unwrap();
+            assert_eq!(decoded(&events.frames), [notice]);
+            assert_eq!(sessions.list()[0].session_id.as_deref(), Some("original"));
+            assert!(matches!(
+                sessions.events_for("deck", 0, pinned),
+                Err(DirectError::ConversationChanged)
+            ));
+            assert!(matches!(
+                sessions.pin("deck", "original"),
+                Err(DirectError::Busy(_))
+            ));
+
+            let receipt = sessions
+                .enqueue("deck", json!({"type":"abort","id":"stop"}), legacy)
+                .unwrap()
+                .unwrap();
+            written.clear();
+            dispatch_command(
+                &mut written,
+                &session.state,
+                &close,
+                &mut commands.try_recv().unwrap(),
+            )
+            .await
+            .unwrap();
+            receipt.await.unwrap().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&written).unwrap()["type"],
+                "abort"
+            );
+        }
     }
 
     #[tokio::test]
