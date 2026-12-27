@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
+<meta name="direct-generation" content="">
 <title>Direct chat · omp deck</title>
 <style>
 :root { color-scheme: light dark; --bg: #f4f4f6; --fg: #1b1b1f; --card: #fff; --muted: #6b6b76; --line: #d9d9e0; --accent: #1971c2; --error: #c92a2a; }
@@ -140,7 +141,14 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   const $ = id => document.getElementById(id);
   const id = location.pathname.split('/').filter(Boolean).pop();
   const api = '/api/direct/' + encodeURIComponent(decodeURIComponent(id));
-  const key = 'omp-deck.direct.' + id;
+  const generation = document.querySelector('meta[name="direct-generation"]').content;
+  const pinned = generation !== '';
+  const expected = pinned ? new URLSearchParams(location.search).get('sessionId') : null;
+  const pinQuery = pinned ? new URLSearchParams({sessionId: expected, generation}).toString() : '';
+  const key = pinned ? 'omp-deck.pinned.' + JSON.stringify([id, expected, generation]) : 'omp-deck.direct.' + id;
+  const changedMessage = 'The conversation changed. Sending is disabled.';
+  const inFlight = new Set();
+  let changed = false;
   const nonce = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   let nextId = 0, cursor = 0, alive = false, rpcReady = false, connected = false, exited = false;
   let polling = false, pollTimer, started = false, syncing = false, syncAgain = false;
@@ -166,7 +174,11 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   const str = value => typeof value === 'string' ? value : value == null ? '' : JSON.stringify(value);
   function readStore(name) { try { return sessionStorage.getItem(key + name); } catch (_) { return null; } }
   function store(name, value) { try { sessionStorage.setItem(key + name, value); } catch (_) { /* In-memory draft is retained. */ } }
-  function say(text, error = false) { $('draft-status').textContent = text; $('draft-status').classList.toggle('error', error); }
+  function say(text, error = false) {
+    if (changed) return;
+    $('draft-status').textContent = text;
+    $('draft-status').classList.toggle('error', error);
+  }
   function notice(text, error = false, key) {
     if (!text) return;
     const container = $('activity');
@@ -218,7 +230,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   function updateControls() {
     const ready = alive && rpcReady && connected && !closing;
-    $('status').textContent = exited ? 'Session ended' : closing ? 'Closing…' : !connected ? 'Connecting / reconnecting…' : !rpcReady ? 'Starting omp…' : compacting ? 'Compacting…' : retrying ? 'Retrying…' : streaming ? 'Streaming…' : unsettled ? 'Background work…' : 'Ready';
+    $('status').textContent = changed ? changedMessage : exited ? 'Session ended' : closing ? 'Closing…' : !connected ? 'Connecting / reconnecting…' : !rpcReady ? 'Starting omp…' : compacting ? 'Compacting…' : retrying ? 'Retrying…' : streaming ? 'Streaming…' : unsettled ? 'Background work…' : 'Ready';
     $('session-meta').textContent = sessionId;
     $('session-meta').title = sessionId;
     const title = sessionName || 'Direct chat';
@@ -232,19 +244,44 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     $('abort').disabled = !ready || !(streaming || compacting || retrying || unsettled || submitting);
     $('send').disabled = !ready || submitting || readingImages || loadingImages || (!$('draft').value.trim() && !images.length);
     $('send').textContent = submitting ? 'Sending…' : streaming ? ($('delivery').value === 'steer' ? 'Steer' : 'Queue') : 'Send';
-    $('attach').disabled = readingImages || loadingImages;
+    $('attach').disabled = (pinned && exited) || readingImages || loadingImages;
+  }
+  function invalidatePin() {
+    if (changed) return;
+    changed = true;
+    exited = true;
+    alive = false;
+    clearTimeout(pollTimer);
+    for (const controller of inFlight) controller.abort();
+    for (const [requestId] of pending) finishRequest(requestId, new Error(changedMessage));
+    promptTickets.clear();
+    dialogs.clear();
+    dismissDialog();
+    closePicker();
+    $('help').hidden = true;
+    $('composer').inert = true;
+    updateControls();
   }
   async function http(path, options = {}, timeout = 20000) {
+    if (changed) throw new Error(changedMessage);
     const controller = new AbortController();
+    if (pinned) {
+      path += (path.includes('?') ? '&' : '?') + pinQuery;
+      inFlight.add(controller);
+    }
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
       const r = await fetch(path, {...options, signal: controller.signal, cache: 'no-store'});
+      if (pinned && r.status === 412) invalidatePin();
+      if (changed) throw new Error(changedMessage);
       if (!r.ok) {
         const message = (await r.text()).slice(0, 2000);
         const error = new Error(message || 'HTTP ' + r.status); error.status = r.status; throw error;
       }
-      return options.method ? null : await r.json();
-    } finally { clearTimeout(timer); }
+      const data = options.method ? null : await r.json();
+      if (changed) throw new Error(changedMessage);
+      return data;
+    } finally { clearTimeout(timer); inFlight.delete(controller); }
   }
   const post = command => http(api + '/command', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(command)});
   function finishRequest(id, error, data) {
@@ -469,7 +506,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       historyRestored = true;
       retryHistoryWhenSettled = false;
     } catch (e) {
-      if (!pagedRecovery) {
+      if (!exited && !pagedRecovery) {
         try { await pageHistory(); retryHistoryWhenSettled = false; historyRestored = true; }
         catch (pageError) {
           retryHistoryWhenSettled = pageError.code === 'session_busy' || pageError.code === 'stale_cursor';
@@ -606,6 +643,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     const thread = $('thread'); const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
     try {
       const data = await http(api + '/events?after=' + cursor);
+      if (changed) return;
       const recoveringRequests = data.reset ? Array.from(pending.keys()) : [];
       const reconnected = !connected;
       connected = true; alive = !!data.alive; rpcReady = !!data.ready;
@@ -639,6 +677,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       if (!alive) endSession(data.error);
       if (atBottom) thread.scrollTop = thread.scrollHeight;
     } catch (e) {
+      if (changed) return;
       connected = false;
       retireRunningTools();
       if (e.status === 404 || e.status === 410) endSession('Direct session not found.');
@@ -679,7 +718,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         read.onsuccess = () => resolve(read.result);
         read.onerror = () => reject(read.error);
       });
-      if (!imageRevision && Array.isArray(result)) images = result;
+      if (!changed && !imageRevision && Array.isArray(result)) images = result;
     } catch (_) { say('Saved attachments could not be restored.', true); }
     finally { loadingImages = false; renderPreviews(); }
   }
@@ -694,6 +733,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   }
   const bytesUsed = () => images.reduce((sum, image) => sum + Math.ceil(image.data.length * .75), 0);
   async function addImages(files) {
+    if (pinned && exited) return;
     if (readingImages || loadingImages) { say('Wait for the current image import to finish.', true); return; }
     readingImages = true; updateControls(); const errors = [];
     try {
@@ -702,6 +742,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         if (images.length >= 12 || file.size + bytesUsed() > MAX_IMAGE_BYTES) { errors.push('Attachments are limited to 12 images and 12 MiB total'); break; }
         try {
           const url = await new Promise((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result); reader.onerror = reader.onabort = () => reject(new Error('Could not read image')); reader.readAsDataURL(file); });
+          if (pinned && exited) return;
           const data = String(url).split(',')[1];
           if (!data || !imageSource({mimeType: file.type, data})) throw new Error('Invalid image data');
           images.push({type: 'image', mimeType: file.type, data, name: file.name}); imageRevision++;
@@ -800,6 +841,12 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     if (!ticket.images.length && name === 'model') { openPicker(args); consumeDraft(ticket); return; }
     if (!ticket.images.length && name === 'help') { openHelp(); consumeDraft(ticket); return; }
     let command, transition = false;
+    if (pinned && name && (ticket.images.length || !(
+      (name === 'resume' || name === 'compact' || name === 'abort') && !args
+    ))) {
+      say('This slash command is not available in a pinned conversation.', true);
+      return;
+    }
     if (!ticket.images.length) {
       if (name === 'resume') { command = args ? {type: 'switch_session', sessionId: args} : {type: 'resume'}; transition = !!args; }
       else if (name === 'new' && !args) { command = {type: 'new_session'}; transition = true; }
@@ -816,6 +863,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
         ...(command.type === 'prompt' ? {ticket} : {}),
         ...(transition ? {apply: data => { if (!data?.cancelled) { clearView(); syncHistory(); } }} : {})
       });
+      if (changed) return;
       if (data?.cancelled) say('Command cancelled. Draft kept.');
       else { consumeDraft(ticket); say(''); if (!transition && (command.type !== 'prompt' || data?.agentInvoked === false)) refreshState(); }
       store('.pending', '');
@@ -845,6 +893,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       await post({type: 'extension_ui_response', id: frame.id, ...value});
       dialogs.delete(frame.id); if (currentDialog === frame.id) dismissDialog(); showNextDialog();
     } catch (e) {
+      if (changed) return;
       frame.responding = false;
       if (currentDialog === frame.id) { $('dialog-error').textContent = e.message; for (const b of $('dialog-actions').querySelectorAll('button')) b.disabled = false; }
       else notice('Dialog cancellation failed: ' + e.message, true);

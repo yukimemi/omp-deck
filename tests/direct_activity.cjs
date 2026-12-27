@@ -48,7 +48,7 @@ class Node {
   scrollIntoView() { this.scrolledIntoView = true; }
 }
 
-function chat() {
+function chat({generation = '', session = '', serve} = {}) {
   const nodes = new Map();
   const get = id => {
     if (!nodes.has(id)) nodes.set(id, new Node('div'));
@@ -57,27 +57,119 @@ function chat() {
   get('draft').value = '';
   const responses = [];
   const ui = vm.runInNewContext(script + `
-    return { frameEvent, replaceHistory, applyState, poll, notice, clearNotice };
+    return { frameEvent, replaceHistory, applyState, poll, notice, clearNotice, post, http };
   })()`, {
-    document: { hidden: false, getElementById: get, createElement: tag => new Node(tag) },
-    location: { pathname: '/direct/test' },
+    document: { hidden: false, getElementById: get, createElement: tag => new Node(tag), querySelector: () => ({content: generation}) },
+    location: { pathname: '/direct/test%2Fbridge', search: session },
+    URLSearchParams,
     setTimeout: () => 1,
     clearTimeout: () => {},
     AbortController,
-    dismissDialog: () => {},
+    dismissDialog: () => { get('extension-dialog').open = false; },
+    closePicker: () => { get('picker').hidden = true; },
     showNextDialog: () => {},
-    fetch: async () => {
+    fetch: serve || (async () => {
       const next = responses.shift();
       if (next instanceof Error) throw next;
       assert.ok(next, 'unexpected poll');
       return { ok: true, json: async () => next };
-    },
+    }),
   });
   const poll = async data => { responses.push(data); await ui.poll(); };
   const frame = (type, id, fields = {}) => ui.frameEvent({ type, toolCallId: id, toolName: 'bash', ...fields });
   const headings = id => get(id).children.map(node => node.children[0]?.textContent ?? node.textContent);
   return { ...ui, get, frame, headings, poll };
 }
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+const success = data => ({ok: true, status: 200, json: async () => data});
+const failure = status => ({ok: false, status, text: async () => 'rejected'});
+
+test('pinned state and paged history stay bound; a send race permanently stops the tab', async () => {
+  let cursor = 0, active = true, transitioning = true, delayPoll, inFlight;
+  const replies = [], requests = [];
+  const ui = chat({generation: '7', session: '?sessionId=%73ession-1', serve: async (url, options) => {
+    const target = new URL(url, 'http://test');
+    requests.push(target);
+    assert.equal(target.searchParams.get('sessionId'), 'session-1');
+    assert.equal(target.searchParams.get('generation'), '7');
+    if (target.pathname.endsWith('/events')) {
+      if (transitioning) return failure(409);
+      if (delayPoll) return new Promise(resolve => { inFlight = {resolve, signal: options.signal}; });
+      return success({alive: true, ready: true, cursor: ++cursor, frames: replies.splice(0)});
+    }
+    const command = JSON.parse(options.body);
+    if (!active) return failure(412);
+    const response = {type: 'response', command: command.type, id: command.id, success: command.type !== 'get_messages'};
+    if (command.type === 'get_state') response.data = {sessionId: 'session-1', sessionName: 'Original'};
+    if (command.type === 'get_messages_page') {
+      response.data = command.cursor
+        ? {messages: [{role: 'user', content: 'second page'}]}
+        : {messages: [{role: 'user', content: 'first page'}], nextCursor: 'page-2'};
+    }
+    replies.push(response);
+    return success();
+  }});
+  ui.get('draft').value = 'my draft';
+  await ui.poll();
+  assert.match(ui.get('status').textContent, /connecting/i);
+  transitioning = false;
+  for (let i = 0; i < 4; i++) { await ui.poll(); await flush(); }
+  assert.equal(ui.get('title').textContent, 'Original');
+  assert.equal(ui.get('conversation').childElementCount, 2);
+  ui.get('extension-dialog').open = true;
+  delayPoll = true;
+  const pendingPoll = ui.poll();
+
+  active = false;
+  await assert.rejects(ui.post({type: 'prompt', message: 'my draft', images: [{data: 'AAAA'}]}), /conversation changed/i);
+  assert.equal(inFlight.signal.aborted, true);
+  inFlight.resolve(success({alive: true, ready: true, cursor: 99, frames: [{type: 'notice', message: 'late response'}]}));
+  await pendingPoll;
+  const stoppedAt = requests.length;
+  active = true;
+  await ui.poll();
+  await assert.rejects(ui.http('/api/direct/test%2Fbridge', {method: 'DELETE'}), /conversation changed/i);
+  assert.equal(requests.length, stoppedAt);
+  assert.equal(ui.headings('activity').includes('late response'), false);
+  assert.match(ui.get('status').textContent, /conversation changed/i);
+  assert.equal(ui.get('send').disabled, true);
+  assert.equal(ui.get('attach').disabled, true);
+  assert.equal(ui.get('composer').inert, true);
+  assert.equal(ui.get('extension-dialog').open, false);
+  assert.equal(ui.get('draft').value, 'my draft');
+});
+
+test('a switch before the first pinned poll stops the page; an unpinned tab still follows', async () => {
+  const pinned = chat({generation: '7', session: '?sessionId=original', serve: async () => failure(412)});
+  await pinned.poll();
+  assert.match(pinned.get('status').textContent, /conversation changed/i);
+
+  let active = 'original', cursor = 0;
+  const replies = [];
+  const unpinned = chat({serve: async (url, options) => {
+    const query = new URL(url, 'http://test').searchParams;
+    assert.equal(query.has('sessionId'), false);
+    assert.equal(query.has('generation'), false);
+    if (!options.method) {
+      return success({alive: true, ready: true, cursor: ++cursor, frames: replies.splice(0)});
+    }
+    const {type, id} = JSON.parse(options.body);
+    const data = type === 'get_state' ? {sessionId: active, sessionName: active} : {messages: []};
+    replies.push({type: 'response', command: type, id, success: true, data});
+    return success();
+  }});
+  await unpinned.poll();
+  await unpinned.poll();
+  await flush();
+  assert.equal(unpinned.get('title').textContent, 'original');
+  active = 'replacement';
+  replies.push({type: 'session_info_update', info: {sessionId: active}});
+  await unpinned.poll();
+  await unpinned.poll();
+  assert.equal(unpinned.get('title').textContent, 'replacement');
+  assert.equal(unpinned.get('status').textContent, 'Ready');
+});
 
 test('successful and failed tools are archived and a late update cannot resurrect either', () => {
   const ui = chat();

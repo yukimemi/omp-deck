@@ -2,11 +2,15 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fmt, io,
+    fmt,
+    future::poll_fn,
+    io,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,9 +18,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdin, ChildStdout},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -116,6 +120,7 @@ impl Frame {
 #[derive(Debug)]
 pub enum DirectError {
     NotFound,
+    ConversationChanged,
     Invalid(String),
     Unavailable(String),
     Busy(String),
@@ -125,6 +130,9 @@ impl fmt::Display for DirectError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotFound => formatter.write_str("Direct session not found"),
+            Self::ConversationChanged => {
+                formatter.write_str("The conversation changed. Sending is disabled.")
+            }
             Self::Invalid(message) | Self::Unavailable(message) | Self::Busy(message) => {
                 formatter.write_str(message)
             }
@@ -133,6 +141,22 @@ impl fmt::Display for DirectError {
 }
 
 impl std::error::Error for DirectError {}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Target<'a> {
+    Any,
+    Session(&'a str),
+    Pinned(&'a str, u64),
+}
+
+impl Target<'_> {
+    fn changed(self) -> DirectError {
+        match self {
+            Self::Pinned(..) => DirectError::ConversationChanged,
+            _ => DirectError::NotFound,
+        }
+    }
+}
 
 struct Session {
     path: String,
@@ -150,11 +174,13 @@ struct SessionState {
     ready: bool,
     error: Option<String>,
     activity: Activity,
+    generation: u64,
     /// Set once the session is being handed to a collab process; refuses
     /// further commands so nothing starts between the idle check and close.
     switching: bool,
     pending_commands: Vec<PendingCommand>,
     dialog_writes: usize,
+    bound_dialog_writes: usize,
 }
 
 impl SessionState {
@@ -171,6 +197,9 @@ struct PendingCommand {
     id: Option<String>,
     acknowledged: bool,
     prompt_finished: bool,
+    bound: bool,
+    transition: bool,
+    dispatched: Option<u64>,
 }
 
 impl SessionState {
@@ -179,7 +208,7 @@ impl SessionState {
             !pending.acknowledged && pending.kind == response.command && pending.id == response.id
         }) {
             let pending = &mut self.pending_commands[index];
-            if pending.kind == "prompt"
+            if has_prompt_result(&pending.kind)
                 && response.success
                 && agent_invoked != Some(false)
                 && !pending.prompt_finished
@@ -193,7 +222,9 @@ impl SessionState {
 
     fn prompt_result(&mut self, id: Option<&str>) {
         if let Some(index) = self.pending_commands.iter().position(|pending| {
-            pending.kind == "prompt" && pending.id.as_deref() == id && !pending.prompt_finished
+            has_prompt_result(&pending.kind)
+                && pending.id.as_deref() == id
+                && !pending.prompt_finished
         }) {
             if self.pending_commands[index].acknowledged {
                 self.pending_commands.remove(index);
@@ -204,10 +235,25 @@ impl SessionState {
     }
 }
 
+type DispatchResult = Result<(), DirectError>;
+
 struct QueuedCommand {
     bytes: Vec<u8>,
-    dialog_response: Option<String>,
+    id: Option<String>,
+    kind: String,
+    bound: Option<(u64, bool)>,
+    receipt: Option<oneshot::Sender<DispatchResult>>,
     _budget: OwnedSemaphorePermit,
+}
+
+impl QueuedCommand {
+    fn is_dialog(&self) -> bool {
+        self.kind == "extension_ui_response"
+    }
+
+    fn matches(&self, pending: &PendingCommand) -> bool {
+        pending.kind == self.kind && pending.id == self.id
+    }
 }
 
 impl DirectSessions {
@@ -244,14 +290,19 @@ impl DirectSessions {
             ready: false,
             error: None,
             activity: Activity::default(),
+            generation: 1,
             switching: false,
             pending_commands: vec![PendingCommand {
                 kind: "get_state".into(),
                 id: Some("deck-state".into()),
                 acknowledged: false,
                 prompt_finished: false,
+                bound: false,
+                transition: false,
+                dispatched: Some(1),
             }],
             dialog_writes: 0,
+            bound_dialog_writes: 0,
         }));
         let session = Arc::new(Session {
             path,
@@ -304,26 +355,49 @@ impl DirectSessions {
         result
     }
 
+    fn get(&self, id: &str) -> Result<Arc<Session>, DirectError> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(DirectError::NotFound)
+    }
+
+    pub(crate) fn pin(&self, id: &str, expected: &str) -> Result<u64, DirectError> {
+        let session = self.get(id)?;
+        let state = session.state.lock().unwrap();
+        if !valid_session_id(expected) {
+            return Err(DirectError::Invalid("Invalid omp session ID".into()));
+        }
+        state.check_session(Target::Pinned(expected, state.generation))?;
+        if !state.alive || !state.ready {
+            return Err(DirectError::ConversationChanged);
+        }
+        Ok(state.generation)
+    }
+
+    pub(crate) fn exists(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(id)
+    }
+
     pub fn events(&self, id: &str, after: u64) -> Option<Events> {
-        self.events_for(id, after, None).ok()
+        self.events_for(id, after, Target::Any).ok()
     }
 
     pub(crate) fn events_for(
         &self,
         id: &str,
         after: u64,
-        expected: Option<&str>,
+        target: Target<'_>,
     ) -> Result<Events, DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or(DirectError::NotFound)?;
+        let session = self.get(id)?;
         let state = session.state.lock().unwrap();
-        state.check_session(expected)?;
-        let (frames, cursor, reset) = state.replay.since(after);
+        state.check_session(target)?;
+        let (frames, cursor, reset) = match target {
+            Target::Pinned(_, generation) => state.replay.since_generation(after, Some(generation)),
+            _ => state.replay.since(after),
+        };
         Ok(Events {
             frames,
             cursor,
@@ -340,14 +414,17 @@ impl DirectSessions {
     /// omp session id is unknown (resuming a guess would open the wrong
     /// conversation).
     pub fn prepare_switch(&self, id: &str) -> Result<SwitchTarget, DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or(DirectError::NotFound)?;
+        self.prepare_switch_for(id, Target::Any)
+    }
+
+    pub(crate) fn prepare_switch_for(
+        &self,
+        id: &str,
+        target: Target<'_>,
+    ) -> Result<SwitchTarget, DirectError> {
+        let session = self.get(id)?;
         let mut state = session.state.lock().unwrap();
+        state.check_session(target)?;
         if !state.alive || !state.ready || state.switching || *session.close.borrow() {
             return Err(DirectError::Unavailable(
                 "Direct session is not running".into(),
@@ -371,25 +448,33 @@ impl DirectSessions {
     }
 
     pub async fn send(&self, id: &str, command: Value) -> Result<(), DirectError> {
-        self.send_for(id, command, None)
+        self.send_for(id, command, Target::Any).await
     }
 
-    pub(crate) fn send_for(
+    pub(crate) async fn send_for(
+        &self,
+        id: &str,
+        command: Value,
+        target: Target<'_>,
+    ) -> Result<(), DirectError> {
+        if let Some(receipt) = self.enqueue(id, command, target)? {
+            receipt
+                .await
+                .map_err(|_| DirectError::Unavailable("RPC command was not confirmed".into()))??;
+        }
+        Ok(())
+    }
+
+    fn enqueue(
         &self,
         id: &str,
         mut command: Value,
-        expected: Option<&str>,
-    ) -> Result<(), DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .get(id)
-            .cloned()
-            .ok_or(DirectError::NotFound)?;
+        target: Target<'_>,
+    ) -> Result<Option<oneshot::Receiver<DispatchResult>>, DirectError> {
+        let session = self.get(id)?;
         validate_command(&command)?;
-        // prompt_result is correlated by id, including for callers that omit one.
-        if command["type"] == "prompt" && command.get("id").is_none() {
+        // These commands can acknowledge before their input has settled.
+        if command["type"].as_str().is_some_and(has_prompt_result) && command.get("id").is_none() {
             command["id"] = json!(format!(
                 "deck-prompt-{}-{}",
                 *ID_PREFIX,
@@ -397,17 +482,35 @@ impl DirectSessions {
             ));
         }
         let kind = command["type"].as_str().expect("validated command");
-        let dialog_response = if command["type"] == "extension_ui_response" {
-            command["id"].as_str().map(str::to_owned)
-        } else {
-            None
-        };
+        let is_dialog = kind == "extension_ui_response";
+        let command_id = command["id"].as_str();
+        // Slash commands are extensible and can switch conversations inside omp.
+        let transition = changes_context(kind)
+            || (matches!(kind, "prompt" | "steer" | "follow_up" | "abort_and_prompt")
+                && command["message"].as_str().is_some_and(|message| {
+                    message
+                        .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                        .starts_with('/')
+                }));
         let bytes = encode_command(&command)?;
         let budget = Arc::clone(&session.command_budget)
             .try_acquire_many_owned(bytes.len() as u32)
             .map_err(|_| DirectError::Unavailable("RPC command queue is full".into()))?;
         let mut state = session.state.lock().unwrap();
-        state.check_session(expected)?;
+        state.check_session(target)?;
+        if matches!(target, Target::Pinned(..)) && transition {
+            return Err(DirectError::Invalid(
+                "Conversation-changing and raw slash commands are disabled in a pinned page".into(),
+            ));
+        }
+        if transition
+            && (state.pending_commands.iter().any(|pending| pending.bound)
+                || state.bound_dialog_writes != 0)
+        {
+            return Err(DirectError::Busy(
+                "Wait for the current RPC command before changing conversations".into(),
+            ));
+        }
         if !state.alive || *session.close.borrow() || state.switching {
             return Err(DirectError::Unavailable(
                 state
@@ -419,24 +522,38 @@ impl DirectSessions {
         if !state.ready {
             return Err(DirectError::Unavailable("RPC child is not ready".into()));
         }
-        if dialog_response.is_none() && state.pending_commands.len() >= MAX_COMMANDS {
+        if !is_dialog && state.pending_commands.len() >= MAX_COMMANDS {
             return Err(DirectError::Unavailable("RPC command queue is full".into()));
         }
-        if dialog_response.is_none()
-            && state.pending_commands.iter().any(|pending| {
-                pending.kind == kind && pending.id.as_deref() == command["id"].as_str()
-            })
+        if !is_dialog
+            && state
+                .pending_commands
+                .iter()
+                .any(|pending| pending.kind == kind && pending.id.as_deref() == command_id)
         {
             return Err(DirectError::Invalid(
                 "RPC command id is already pending".into(),
             ));
         }
-        let is_dialog = dialog_response.is_some();
+        let bound = match target {
+            Target::Any => None,
+            Target::Session(_) => Some((state.generation, false)),
+            Target::Pinned(_, generation) => Some((generation, true)),
+        };
+        let (receipt, completion) = if bound.is_some() {
+            let (tx, rx) = oneshot::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         session
             .commands
             .try_send(QueuedCommand {
                 bytes,
-                dialog_response,
+                id: command_id.map(str::to_owned),
+                kind: kind.to_owned(),
+                bound,
+                receipt,
                 _budget: budget,
             })
             .map_err(|error| match error {
@@ -449,25 +566,35 @@ impl DirectSessions {
             })?;
         if is_dialog {
             state.dialog_writes += 1;
+            state.bound_dialog_writes += usize::from(completion.is_some());
         } else {
             state.pending_commands.push(PendingCommand {
                 kind: kind.to_owned(),
-                id: command["id"].as_str().map(str::to_owned),
+                id: command_id.map(str::to_owned),
                 acknowledged: false,
                 prompt_finished: false,
+                bound: completion.is_some(),
+                transition,
+                dispatched: None,
             });
         }
-        Ok(())
+        Ok(completion)
     }
 
     pub async fn close(&self, id: &str) -> Result<(), DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .remove(id)
-            .ok_or(DirectError::NotFound)?;
-        session.close.send_replace(true);
+        self.close_for(id, Target::Any).await
+    }
+
+    pub(crate) async fn close_for(&self, id: &str, target: Target<'_>) -> Result<(), DirectError> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(id).ok_or(DirectError::NotFound)?;
+            let state = session.state.lock().unwrap();
+            state.check_session(target)?;
+            session.close.send_replace(true);
+            drop(state);
+            sessions.remove(id).expect("session was present")
+        };
         let mut finished = session.finished.clone();
         let completed = finished
             .wait_for(Option::is_some)
@@ -624,6 +751,7 @@ struct RecordedFrame {
     frame: Frame,
     dialog_id: Option<String>,
     update: Option<UpdateKey>,
+    generation: Option<u64>,
 }
 
 struct Replay {
@@ -651,11 +779,22 @@ impl Replay {
         }
     }
 
+    #[cfg(test)]
     fn push(
         &mut self,
         frame: Frame,
         dialog_id: Option<String>,
         update: Option<UpdateKey>,
+    ) -> Result<(), String> {
+        self.record(frame, dialog_id, update, None)
+    }
+
+    fn record(
+        &mut self,
+        frame: Frame,
+        dialog_id: Option<String>,
+        update: Option<UpdateKey>,
+        generation: Option<u64>,
     ) -> Result<(), String> {
         if let Some(id) = &dialog_id {
             self.resolve_dialog(id);
@@ -672,15 +811,15 @@ impl Replay {
             frame,
             dialog_id,
             update,
+            generation,
         };
         // Adjacent deltas for the same block carry newer full snapshots.
         // Their positions remain represented by the merged cursor range;
         // never absorb block transitions, tool events, responses or dialogs.
         if recorded.update.is_some()
-            && self
-                .frames
-                .back()
-                .is_some_and(|previous| previous.update.as_ref() == recorded.update.as_ref())
+            && self.frames.back().is_some_and(|previous| {
+                previous.generation == generation && previous.update == recorded.update
+            })
         {
             let previous = self.frames.pop_back().expect("adjacent update exists");
             self.bytes -= previous.frame.len();
@@ -712,6 +851,12 @@ impl Replay {
     }
 
     fn since(&self, after: u64) -> (Vec<Frame>, u64, bool) {
+        self.since_generation(after, None)
+    }
+
+    fn since_generation(&self, after: u64, generation: Option<u64>) -> (Vec<Frame>, u64, bool) {
+        let visible =
+            |frame: &RecordedFrame| generation.is_none() || generation == frame.generation;
         let oldest = self
             .frames
             .front()
@@ -722,7 +867,7 @@ impl Replay {
             let mut pending: Vec<_> = self
                 .pending
                 .values()
-                .filter(|frame| frame.cursor < oldest)
+                .filter(|frame| frame.cursor < oldest && visible(frame))
                 .collect();
             pending.sort_unstable_by_key(|frame| frame.cursor);
             frames.extend(pending.into_iter().map(|frame| frame.frame.clone()));
@@ -730,7 +875,7 @@ impl Replay {
         frames.extend(
             self.frames
                 .iter()
-                .filter(|frame| reset || frame.cursor > after)
+                .filter(|frame| (reset || frame.cursor > after) && visible(frame))
                 .filter(|frame| {
                     frame.dialog_id.as_ref().is_none_or(|id| {
                         self.pending
@@ -1013,19 +1158,161 @@ fn text(value: &Value, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn has_prompt_result(kind: &str) -> bool {
+    matches!(kind, "prompt" | "abort_and_prompt")
+}
+
+fn changes_context(kind: &str) -> bool {
+    matches!(kind, "new_session" | "switch_session" | "clear_context")
+}
+
 impl SessionState {
-    fn check_session(&self, expected: Option<&str>) -> Result<(), DirectError> {
-        if let Some(expected) = expected {
-            if self.pending_commands.iter().any(|command| {
-                matches!(
-                    command.kind.as_str(),
-                    "new_session" | "switch_session" | "clear_context"
-                )
-            }) {
-                return Err(DirectError::Busy("Direct conversation is changing".into()));
+    fn check_session(&self, target: Target<'_>) -> Result<(), DirectError> {
+        let expected = match target {
+            Target::Any => return Ok(()),
+            Target::Session(id) => id,
+            Target::Pinned(id, generation) => {
+                if self.generation != generation {
+                    return Err(target.changed());
+                }
+                id
             }
-            if self.activity.session_id.as_deref() != Some(expected) {
-                return Err(DirectError::NotFound);
+        };
+        if self.switching || self.changing() {
+            return Err(DirectError::Busy("Direct conversation is changing".into()));
+        }
+        if self.activity.session_id.as_deref() != Some(expected) {
+            return Err(target.changed());
+        }
+        Ok(())
+    }
+
+    fn changing(&self) -> bool {
+        self.pending_commands
+            .iter()
+            .any(|pending| pending.transition)
+    }
+
+    fn opaque_transition_active(&self) -> bool {
+        self.pending_commands.iter().any(|pending| {
+            pending.transition && pending.dispatched.is_some() && !changes_context(&pending.kind)
+        })
+    }
+
+    fn replay_generation(&self) -> Option<u64> {
+        (self.activity.session_id.is_some()
+            && !self
+                .pending_commands
+                .iter()
+                .any(|pending| pending.transition && pending.dispatched.is_some()))
+        .then_some(self.generation)
+    }
+
+    fn apply_activity(&mut self, frame: &Value) {
+        if self.activity.apply(frame) {
+            self.generation += 1;
+        }
+    }
+
+    fn finish_dialog_write(&mut self, bound: bool) {
+        self.dialog_writes -= 1;
+        self.bound_dialog_writes -= usize::from(bound);
+    }
+
+    fn forget_conversation(&mut self) {
+        self.activity.session_id = None;
+        self.activity.session_name = None;
+        self.generation += 1;
+    }
+
+    fn discard(&mut self, command: &QueuedCommand) {
+        if command.is_dialog() {
+            self.finish_dialog_write(command.bound.is_some());
+        } else {
+            self.pending_commands
+                .retain(|pending| !command.matches(pending));
+        }
+    }
+
+    fn record_incoming(
+        &mut self,
+        frame: Frame,
+        dialog_id: Option<String>,
+        update: Option<UpdateKey>,
+        response: Option<&Response>,
+        tracked: Option<&Value>,
+    ) -> Result<(), String> {
+        let generation = self.replay_generation();
+        let opaque_transition = self.opaque_transition_active();
+        let result = tracked.filter(|frame| frame["type"] == "prompt_result");
+        // Delayed replies belong to the conversation that dispatched the command.
+        let owner = if let Some(response) = response {
+            self.pending_commands
+                .iter()
+                .find(|pending| {
+                    !pending.acknowledged
+                        && pending.kind == response.command
+                        && pending.id == response.id
+                })
+                .and_then(|pending| pending.dispatched)
+        } else if let Some(result) = result {
+            let id = result["id"].as_str();
+            self.pending_commands
+                .iter()
+                .find(|pending| has_prompt_result(&pending.kind) && pending.id.as_deref() == id)
+                .and_then(|pending| pending.dispatched)
+        } else {
+            generation
+        };
+        if let Some(tracked) = tracked
+            && ((response.is_none() && result.is_none())
+                || owner == Some(self.generation)
+                || response.is_some_and(|response| changes_context(&response.command)))
+        {
+            self.apply_activity(tracked);
+        }
+        if let Some(result) = result {
+            self.prompt_result(result["id"].as_str());
+        }
+        if let Some(response) = response {
+            if changes_context(&response.command) && !response.success {
+                // A switch can fail after omp has started changing its context.
+                self.forget_conversation();
+            }
+            self.response(
+                response,
+                tracked.and_then(|value| flag(&value["data"], "agentInvoked")),
+            );
+        }
+        if opaque_transition && !self.opaque_transition_active() {
+            // Only an identity observation after the slash command settles is authoritative.
+            self.forget_conversation();
+        }
+        let visible = generation
+            .filter(|&generation| self.generation == generation && owner == Some(generation));
+        self.replay.record(frame, dialog_id, update, visible)
+    }
+
+    fn check_write(&self, command: &QueuedCommand) -> Result<(), DirectError> {
+        if let Some((generation, pinned)) = command.bound {
+            if self.generation != generation {
+                return Err(if pinned {
+                    DirectError::ConversationChanged
+                } else {
+                    DirectError::NotFound
+                });
+            }
+            if pinned
+                && command.is_dialog()
+                && command
+                    .id
+                    .as_ref()
+                    .and_then(|id| self.replay.pending.get(id))
+                    .is_none_or(|dialog| dialog.generation != Some(generation))
+            {
+                return Err(DirectError::Busy(
+                    "Extension dialog is no longer pending".into(),
+                ));
             }
         }
         Ok(())
@@ -1039,14 +1326,17 @@ impl Activity {
 
     /// Same rules as `direct.html`, so the dashboard and the chat page agree
     /// on what "busy" means.
-    fn apply(&mut self, frame: &Value) {
+    fn apply(&mut self, frame: &Value) -> bool {
+        let mut changed = false;
         match frame.get("type").and_then(Value::as_str) {
             Some("response") if flag(frame, "success") == Some(true) => {
                 let data = frame.get("data").filter(|data| data.is_object());
                 match frame.get("command").and_then(Value::as_str) {
                     Some("get_state") => {
-                        let Some(data) = data else { return };
-                        self.session_id = text(data, "sessionId").filter(|id| valid_session_id(id));
+                        let Some(data) = data else { return false };
+                        let id = text(data, "sessionId").filter(|id| valid_session_id(id));
+                        changed = self.session_id != id;
+                        self.session_id = id;
                         self.session_name = text(data, "sessionName");
                         self.streaming = flag(data, "isStreaming") == Some(true);
                         self.compacting = flag(data, "isCompacting") == Some(true);
@@ -1059,6 +1349,7 @@ impl Activity {
                     Some("switch_session" | "new_session" | "clear_context")
                         if data.is_none_or(|data| flag(data, "cancelled") != Some(true)) =>
                     {
+                        changed = true;
                         self.session_id = None;
                         self.session_name = None;
                     }
@@ -1090,8 +1381,10 @@ impl Activity {
             Some("auto_retry_end") => self.retrying = false,
             Some("session_info_update") => {
                 let info = frame.get("info").unwrap_or(frame);
-                if let Some(id) = text(info, "sessionId").filter(|id| valid_session_id(id)) {
-                    self.session_id = Some(id);
+                if info.get("sessionId").is_some() {
+                    let id = text(info, "sessionId").filter(|id| valid_session_id(id));
+                    changed = self.session_id != id;
+                    self.session_id = id;
                 }
                 if let Some(name) = text(info, "sessionName").or_else(|| text(info, "name")) {
                     self.session_name = Some(name);
@@ -1099,6 +1392,7 @@ impl Activity {
             }
             _ => {}
         }
+        changed
     }
 }
 
@@ -1106,6 +1400,7 @@ async fn read_stdout(
     stdout: ChildStdout,
     state: Arc<Mutex<SessionState>>,
     ready_tx: oneshot::Sender<bool>,
+    probe: Arc<Notify>,
 ) -> Result<(), String> {
     let mut reader = BufReader::new(stdout);
     let mut decoder = Decoder::new();
@@ -1172,7 +1467,7 @@ async fn read_stdout(
                     negotiating = false;
                 }
                 track = response.success
-                    && (tracks_response(&response.command) || response.command == "prompt");
+                    && (tracks_response(&response.command) || has_prompt_result(&response.command));
                 if response.success {
                     let updated = match response.command.as_str() {
                         "get_state" => decode_metadata::<Data<StateModel>>(&frame)?
@@ -1218,18 +1513,16 @@ async fn read_stdout(
             if let Some(id) = cancelled {
                 state.replay.resolve_dialog(&id);
             }
-            state.replay.push(frame, dialog_id, update)?;
-            let agent_invoked = tracked
-                .as_ref()
-                .and_then(|value| flag(&value["data"], "agentInvoked"));
-            if let Some(tracked) = tracked {
-                state.activity.apply(&tracked);
-                if kind == "prompt_result" {
-                    state.prompt_result(tracked["id"].as_str());
-                }
-            }
-            if let Some(response) = received_response {
-                state.response(&response, agent_invoked);
+            let was_changing = state.changing();
+            state.record_incoming(
+                frame,
+                dialog_id,
+                update,
+                received_response.as_ref(),
+                tracked.as_ref(),
+            )?;
+            if was_changing && !state.changing() && state.activity.session_id.is_none() {
+                probe.notify_one();
             }
             if let Some(error) = startup_error {
                 state.error = Some(error);
@@ -1272,6 +1565,8 @@ async fn write_stdin(
     mut commands: mpsc::Receiver<QueuedCommand>,
     state: Arc<Mutex<SessionState>>,
     ready: oneshot::Receiver<bool>,
+    close: watch::Receiver<bool>,
+    probe: Arc<Notify>,
 ) -> Result<(), String> {
     if let Some(negotiate) = await_ready(ready, STARTUP_TIMEOUT).await? {
         if negotiate {
@@ -1287,31 +1582,135 @@ async fn write_stdin(
             .write_all(b"{\"type\":\"get_state\",\"id\":\"deck-state\"}\n")
             .await
             .map_err(|error| format!("RPC state write failed: {error}"))?;
-        while let Some(command) = commands.recv().await {
-            stdin
-                .write_all(&command.bytes)
-                .await
-                .map_err(|error| format!("RPC stdin write failed: {error}"))?;
-            if let Some(id) = command.dialog_response {
-                let cancel = Frame::from_json(
-                    json!({
-                        "type": "extension_ui_request",
-                        "method": "cancel",
-                        "targetId": id,
-                    })
-                    .to_string(),
-                )?;
-                let mut state = state.lock().unwrap();
-                // RPC answers have no response. Inform other attached browsers
-                // once the answer is written, without replaying answered dialogs.
-                if state.replay.resolve_dialog(&id) {
-                    state.replay.push(cancel, None, None)?;
+        loop {
+            tokio::select! {
+                command = commands.recv() => {
+                    let Some(mut command) = command else { break };
+                    write_command(&mut stdin, &state, &close, &mut command).await?;
                 }
-                state.dialog_writes -= 1;
+                _ = probe.notified() => {
+                    let id = format!("deck-probe-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+                    let bytes = encode_command(&json!({"type":"get_state","id":id})).map_err(|error| error.to_string())?;
+                    {
+                        let mut state = state.lock().unwrap();
+                        if state.activity.session_id.is_some() {
+                            continue;
+                        }
+                        let generation = state.generation;
+                        state.pending_commands.push(PendingCommand {
+                            kind: "get_state".into(), id: Some(id), acknowledged: false,
+                            prompt_finished: false, bound: false, transition: false,
+                            dispatched: Some(generation),
+                        });
+                    }
+                    stdin.write_all(&bytes).await.map_err(|error| format!("RPC state write failed: {error}"))?;
+                }
             }
         }
     }
     Ok(())
+}
+
+async fn write_command(
+    stdin: &mut (impl AsyncWrite + Unpin),
+    state: &Mutex<SessionState>,
+    close: &watch::Receiver<bool>,
+    command: &mut QueuedCommand,
+) -> Result<bool, String> {
+    let mut written = 0;
+    loop {
+        // Hold the state lock for each nonblocking write, never across an
+        // await. The terminating newline commits the command to omp.
+        let result = poll_fn(|cx| {
+            let mut state = state.lock().unwrap();
+            let checked = if *close.borrow() {
+                Err(DirectError::Unavailable("RPC child is closing".into()))
+            } else {
+                state.check_write(command)
+            };
+            if let Err(error) = checked {
+                state.discard(command);
+                return Poll::Ready(Ok(Err(error)));
+            }
+            match Pin::new(&mut *stdin).poll_write(cx, &command.bytes[written..]) {
+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(count)) => {
+                    written += count;
+                    if written != command.bytes.len() {
+                        return Poll::Ready(Ok(Ok(())));
+                    }
+                    if command.is_dialog() {
+                        let id = command.id.as_deref().expect("validated dialog id");
+                        // RPC answers have no reply. Retire the dialog in the
+                        // same generation that accepted the answer.
+                        if state.replay.resolve_dialog(id) {
+                            let result = Frame::from_json(
+                                json!({
+                                    "type": "extension_ui_request",
+                                    "method": "cancel",
+                                    "targetId": id,
+                                })
+                                .to_string(),
+                            )
+                            .and_then(|cancel| {
+                                let generation = state.replay_generation();
+                                state.replay.record(cancel, None, None, generation)
+                            });
+                            if let Err(error) = result {
+                                return Poll::Ready(Err(io::Error::other(error)));
+                            }
+                        }
+                        state.finish_dialog_write(command.bound.is_some());
+                    } else {
+                        let generation = state.generation;
+                        let transitioning = state
+                            .pending_commands
+                            .iter()
+                            .any(|pending| pending.transition && pending.dispatched.is_some());
+                        if let Some(pending) = state
+                            .pending_commands
+                            .iter_mut()
+                            .find(|pending| command.matches(pending))
+                        {
+                            let opaque_switch =
+                                pending.transition && !changes_context(&pending.kind);
+                            // Zero denotes a dispatched command whose reply
+                            // cannot be attributed to a confirmed conversation.
+                            pending.dispatched = Some(if transitioning || opaque_switch {
+                                0
+                            } else {
+                                generation
+                            });
+                            if opaque_switch {
+                                state.forget_conversation();
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(Ok(())))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await
+        .map_err(|error| format!("RPC stdin write failed: {error}"))?;
+        if let Err(error) = result {
+            if let Some(receipt) = command.receipt.take() {
+                let _ = receipt.send(Err(error));
+            }
+            if written != 0 {
+                // No subsequent command may complete this partial JSON line.
+                return Err("Conversation changed during a partial RPC write".into());
+            }
+            return Ok(false);
+        }
+        if written == command.bytes.len() {
+            if let Some(receipt) = command.receipt.take() {
+                let _ = receipt.send(Ok(()));
+            }
+            return Ok(true);
+        }
+    }
 }
 
 async fn supervise(
@@ -1328,8 +1727,21 @@ async fn supervise(
         .stderr
         .take()
         .map(|stderr| tokio::spawn(read_stderr(stderr)));
-    let mut reader = tokio::spawn(read_stdout(stdout, Arc::clone(&state), ready_tx));
-    let mut writer = tokio::spawn(write_stdin(stdin, commands, Arc::clone(&state), ready_rx));
+    let probe = Arc::new(Notify::new());
+    let mut reader = tokio::spawn(read_stdout(
+        stdout,
+        Arc::clone(&state),
+        ready_tx,
+        Arc::clone(&probe),
+    ));
+    let mut writer = tokio::spawn(write_stdin(
+        stdin,
+        commands,
+        Arc::clone(&state),
+        ready_rx,
+        close.clone(),
+        probe,
+    ));
     enum End {
         Exited(io::Result<std::process::ExitStatus>),
         Reader(Result<Result<(), String>, tokio::task::JoinError>),
@@ -1395,6 +1807,7 @@ async fn supervise(
         state.alive = false;
         state.pending_commands.clear();
         state.dialog_writes = 0;
+        state.bound_dialog_writes = 0;
         state.replay.pending.clear();
         state.replay.pending_bytes = 0;
         if state.error.is_none() {
@@ -1469,7 +1882,7 @@ async fn drain_reader(mut reader: JoinHandle<Result<(), String>>) -> Option<Stri
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn frame(value: Value) -> Frame {
@@ -1883,9 +2296,11 @@ mod tests {
             ready: true,
             error: None,
             activity: Activity::default(),
+            generation: 1,
             switching: false,
             pending_commands: Vec::new(),
             dialog_writes: 0,
+            bound_dialog_writes: 0,
         };
         state.activity.session_id = session_id.map(str::to_owned);
         state.activity.streaming = busy;
@@ -1903,12 +2318,32 @@ mod tests {
         receiver
     }
 
+    pub(crate) fn route_fixture(sessions: &DirectSessions, id: &str) {
+        idle_session(sessions, id, Some("original"), false);
+    }
+
+    pub(crate) fn route_switch(sessions: &DirectSessions, id: &str, conversation: &str) {
+        sessions
+            .get(id)
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .apply_activity(
+                &json!({"type":"session_info_update","info":{"sessionId":conversation}}),
+            );
+    }
+
     #[tokio::test]
     async fn bound_clients_cannot_read_or_send_to_a_new_conversation() {
         let sessions = DirectSessions::default();
         let mut receiver = idle_session(&sessions, "direct-1", Some("original"), false);
         let prompt = json!({"type":"prompt","id":"neovim","message":"hello"});
-        assert!(sessions.events_for("direct-1", 0, Some("original")).is_ok());
+        assert!(
+            sessions
+                .events_for("direct-1", 0, Target::Session("original"))
+                .is_ok()
+        );
 
         sessions
             .send("direct-1", json!({"type":"new_session","id":"browser"}))
@@ -1916,7 +2351,11 @@ mod tests {
             .unwrap();
         receiver.try_recv().unwrap();
         assert!(matches!(
-            sessions.send_for("direct-1", prompt.clone(), Some("original")),
+            sessions.pin("direct-1", "original"),
+            Err(DirectError::Busy(_))
+        ));
+        assert!(matches!(
+            sessions.enqueue("direct-1", prompt.clone(), Target::Session("original")),
             Err(DirectError::Busy(_))
         ));
 
@@ -1927,20 +2366,225 @@ mod tests {
             state.activity.session_id = Some("replacement".into());
         }
         assert!(matches!(
-            sessions.events_for("direct-1", 0, Some("original")),
+            sessions.events_for("direct-1", 0, Target::Session("original")),
             Err(DirectError::NotFound)
         ));
         assert!(matches!(
-            sessions.send_for("direct-1", prompt.clone(), Some("original")),
+            sessions.enqueue("direct-1", prompt.clone(), Target::Session("original")),
             Err(DirectError::NotFound)
         ));
         assert!(receiver.try_recv().is_err());
         sessions
-            .send_for("direct-1", prompt, Some("replacement"))
+            .enqueue("direct-1", prompt, Target::Session("replacement"))
             .unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&receiver.try_recv().unwrap().bytes).unwrap()["message"],
             "hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn pinned_commands_cannot_cross_a_switch_at_dispatch() {
+        let sessions = DirectSessions::default();
+        let mut receiver = idle_session(&sessions, "deck", Some("original"), false);
+        let generation = sessions.pin("deck", "original").unwrap();
+        let target = Target::Pinned("original", generation);
+        let session = sessions.get("deck").unwrap();
+        let close = session.close.subscribe();
+
+        for command in [
+            json!({"type":"prompt","message":"image","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}),
+            json!({"type":"get_messages_page","cursor":"older"}),
+            json!({"type":"extension_ui_response","id":"dialog","confirmed":true}),
+        ] {
+            let generation = sessions.pin("deck", "original").unwrap();
+            let receipt = sessions
+                .enqueue("deck", command, Target::Pinned("original", generation))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                sessions.enqueue("deck", json!({"type":"new_session"}), Target::Any),
+                Err(DirectError::Busy(_))
+            ));
+            assert!(matches!(
+                sessions.prepare_switch_for("deck", Target::Pinned("original", generation)),
+                Err(DirectError::Busy(_))
+            ));
+            route_switch(&sessions, "deck", "replacement");
+            route_switch(&sessions, "deck", "original");
+
+            let mut written = Vec::new();
+            assert!(
+                !write_command(
+                    &mut written,
+                    &session.state,
+                    &close,
+                    &mut receiver.try_recv().unwrap()
+                )
+                .await
+                .unwrap()
+            );
+            assert!(written.is_empty());
+            assert!(matches!(
+                receipt.await.unwrap(),
+                Err(DirectError::ConversationChanged)
+            ));
+            assert!(!sessions.list()[0].busy);
+        }
+        assert!(matches!(
+            sessions.events_for("deck", 0, target),
+            Err(DirectError::ConversationChanged)
+        ));
+
+        let target = Target::Pinned("original", sessions.pin("deck", "original").unwrap());
+        for command in [
+            json!({"type":"switch_session","sessionId":"replacement"}),
+            json!({"type":"prompt","message":"\u{feff} /new","images":[{"type":"image","data":"AAAA"}]}),
+            json!({"type":"abort_and_prompt","message":"/extension-alias"}),
+        ] {
+            assert!(matches!(
+                sessions.enqueue("deck", command, target),
+                Err(DirectError::Invalid(_))
+            ));
+        }
+
+        let receipt = sessions
+            .enqueue("deck", json!({"type":"get_messages","id":"read"}), target)
+            .unwrap()
+            .unwrap();
+        let mut written = Vec::new();
+        assert!(
+            write_command(
+                &mut written,
+                &session.state,
+                &close,
+                &mut receiver.try_recv().unwrap()
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&written).unwrap()["type"],
+            "get_messages"
+        );
+        assert!(receipt.await.unwrap().is_ok());
+        assert!(matches!(
+            sessions.enqueue("deck", json!({"type":"new_session"}), Target::Any),
+            Err(DirectError::Busy(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_switch_during_a_partial_write_never_commits_the_command() {
+        let sessions = DirectSessions::default();
+        let mut receiver = idle_session(&sessions, "deck", Some("original"), false);
+        let generation = sessions.pin("deck", "original").unwrap();
+        let receipt = sessions
+            .enqueue(
+                "deck",
+                json!({"type":"prompt","message":"must not arrive"}),
+                Target::Pinned("original", generation),
+            )
+            .unwrap()
+            .unwrap();
+        let session = sessions.get("deck").unwrap();
+        let close = session.close.subscribe();
+        let mut command = receiver.try_recv().unwrap();
+        let (mut stdin, mut child) = tokio::io::duplex(1);
+        let committed = async {
+            let result = write_command(&mut stdin, &session.state, &close, &mut command).await;
+            drop(stdin);
+            result
+        };
+        let switched = async {
+            let mut first = [0];
+            child.read_exact(&mut first).await.unwrap();
+            assert_eq!(first, [b'{']);
+            route_switch(&sessions, "deck", "replacement");
+            let mut rest = Vec::new();
+            child.read_to_end(&mut rest).await.unwrap();
+            assert!(rest.is_empty());
+        };
+        let (result, ()) = tokio::join!(committed, switched);
+        assert!(result.is_err());
+        assert!(matches!(
+            receipt.await.unwrap(),
+            Err(DirectError::ConversationChanged)
+        ));
+        assert!(!sessions.list()[0].busy);
+    }
+
+    #[tokio::test]
+    async fn pinned_replay_omits_old_and_unattributed_frames_and_dialogs() {
+        let sessions = DirectSessions::default();
+        let mut receiver = idle_session(&sessions, "deck", Some("original"), false);
+        let first = sessions.pin("deck", "original").unwrap();
+        let session = sessions.get("deck").unwrap();
+        {
+            let mut state = session.state.lock().unwrap();
+            state.replay = Replay::new(1024, 3);
+            for (id, generation) in [("old-dialog", Some(first)), ("unknown-dialog", None)] {
+                state
+                    .replay
+                    .record(frame(json!({"id":id})), Some(id.into()), None, generation)
+                    .unwrap();
+            }
+        }
+        sessions
+            .send("deck", json!({"type":"get_state","id":"late"}))
+            .await
+            .unwrap();
+        write_command(
+            &mut tokio::io::sink(),
+            &session.state,
+            &session.close.subscribe(),
+            &mut receiver.try_recv().unwrap(),
+        )
+        .await
+        .unwrap();
+
+        route_switch(&sessions, "deck", "replacement");
+        let second = sessions.pin("deck", "replacement").unwrap();
+        {
+            let mut state = session.state.lock().unwrap();
+            let reply = json!({"type":"response","command":"get_state","id":"late","success":true,"data":{"sessionId":"original"}});
+            let late = frame(reply.clone());
+            let response: Response = decode_metadata(&late).unwrap();
+            state
+                .record_incoming(late, None, None, Some(&response), Some(&reply))
+                .unwrap();
+            for id in ["current-dialog", "current-message"] {
+                state
+                    .record_incoming(
+                        frame(json!({"id":id})),
+                        (id == "current-dialog").then(|| id.into()),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        let pinned = sessions
+            .events_for("deck", 0, Target::Pinned("replacement", second))
+            .unwrap();
+        let legacy = sessions.events("deck", 0).unwrap();
+        assert!(pinned.reset);
+        assert_eq!(pinned.cursor, legacy.cursor);
+        assert_eq!(
+            decoded(&pinned.frames),
+            [
+                json!({"id":"current-dialog"}),
+                json!({"id":"current-message"})
+            ]
+        );
+        assert_eq!(legacy.frames.len(), 5);
+        assert!(
+            sessions
+                .events_for("deck", pinned.cursor, Target::Pinned("replacement", second))
+                .unwrap()
+                .frames
+                .is_empty()
         );
     }
 
@@ -2008,6 +2652,10 @@ mod tests {
         let sessions = DirectSessions::default();
         let _busy = idle_session(&sessions, "busy", Some("s1"), true);
         let _unknown = idle_session(&sessions, "unknown", None, false);
+        assert!(matches!(
+            sessions.pin("unknown", "s1"),
+            Err(DirectError::ConversationChanged)
+        ));
         assert!(matches!(
             sessions.prepare_switch("busy"),
             Err(DirectError::Busy(_))
