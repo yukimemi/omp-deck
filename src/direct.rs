@@ -121,6 +121,7 @@ impl Frame {
 pub enum DirectError {
     NotFound,
     ConversationChanged,
+    PinUnsupported,
     Invalid(String),
     Unavailable(String),
     Busy(String),
@@ -133,6 +134,9 @@ impl fmt::Display for DirectError {
             Self::ConversationChanged => {
                 formatter.write_str("The conversation changed. Sending is disabled.")
             }
+            Self::PinUnsupported => formatter.write_str(
+                "Pinned Direct requires atomic conversation checks in the omp RPC child.",
+            ),
             Self::Invalid(message) | Self::Unavailable(message) | Self::Busy(message) => {
                 formatter.write_str(message)
             }
@@ -1674,20 +1678,20 @@ async fn dispatch_command(
     close: &watch::Receiver<bool>,
     command: &mut QueuedCommand,
 ) -> Result<(), String> {
-    if matches!(command.bound, Some((_, true))) && !command.is_dialog() {
-        // A generation check alone can miss a switch already buffered on stdout.
-        // Wait for omp's correlated state reply before releasing any payload bytes.
-        let result = confirm_child(stdin, state, close, command).await?;
-        if result.is_err() || command.fence_only {
-            state.lock().unwrap().discard(command);
-            if let Some(receipt) = command.receipt.take() {
-                let _ = receipt.send(result);
-            }
-            return Ok(());
+    if matches!(command.bound, Some((_, true))) {
+        // A state reply describes only that read. It cannot authorize the
+        // next command, and omp has no atomic expected-session RPC guard.
+        let result = if command.fence_only {
+            confirm_child(stdin, state, close, command).await?
+        } else {
+            Err(DirectError::PinUnsupported)
+        };
+        state.lock().unwrap().discard(command);
+        if let Some(receipt) = command.receipt.take() {
+            let _ = receipt.send(result);
         }
+        return Ok(());
     }
-    // Dialog replies use omp's exact request ID for admission. A state command
-    // could be queued behind the very dialog the reply needs to unblock.
     write_command(stdin, state, close, command).await?;
     Ok(())
 }
@@ -2451,11 +2455,44 @@ pub(crate) mod tests {
         receiver
     }
 
-    pub(crate) fn route_fixture(sessions: &DirectSessions, id: &str) {
-        idle_session(sessions, id, Some("original"), false);
+    pub(crate) fn route_fixture(
+        sessions: &DirectSessions,
+        id: &str,
+        active: watch::Receiver<&'static str>,
+    ) -> JoinHandle<()> {
+        let mut queue = idle_session(sessions, id, Some("original"), false);
+        let session = sessions.get(id).unwrap();
+        tokio::spawn(async move {
+            let close = session.close.subscribe();
+            while let Some(mut command) = queue.recv().await {
+                let (mut stdin, child_stdin) = tokio::io::duplex(1024);
+                let dispatch = dispatch_command(&mut stdin, &session.state, &close, &mut command);
+                let child = async {
+                    let line = BufReader::new(child_stdin)
+                        .lines()
+                        .next_line()
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    assert_eq!(request["type"], "get_state");
+                    let reply = json!({"type":"response","command":"get_state","id":request["id"],"success":true,"data":{"sessionId":*active.borrow()}});
+                    let reply_frame = frame(reply.clone());
+                    let response = decode_metadata(&reply_frame).unwrap();
+                    session
+                        .state
+                        .lock()
+                        .unwrap()
+                        .record_incoming(reply_frame, None, None, Some(&response), Some(&reply))
+                        .unwrap();
+                };
+                let (result, ()) = tokio::join!(dispatch, child);
+                result.unwrap();
+            }
+        })
     }
 
-    pub(crate) fn route_switch(sessions: &DirectSessions, id: &str, conversation: &str) {
+    fn route_switch(sessions: &DirectSessions, id: &str, conversation: &str) {
         sessions
             .get(id)
             .unwrap()
@@ -2608,16 +2645,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_dispatch_waits_for_omp_before_sending_attachment_bytes() {
+    async fn pinned_confirmation_observes_buffered_switch_but_never_authorizes_attachment() {
         for changed in [false, true] {
             let sessions = DirectSessions::default();
             let mut commands = idle_session(&sessions, "deck", Some("original"), false);
             let generation = sessions.pin("deck", "original").unwrap();
-            let receipt = sessions.enqueue(
-                "deck",
-                json!({"type":"prompt","message":"attached","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}),
-                Target::Pinned("original", generation),
-            ).unwrap().unwrap();
+            let target = Target::Pinned("original", generation);
+            let receipt = sessions
+                .enqueue_rpc("deck", json!({"type":"get_state"}), target, true)
+                .unwrap()
+                .unwrap();
             let session = sessions.get("deck").unwrap();
             let (mut deck_stdin, child_stdin) = tokio::io::duplex(1024);
             let (mut child_stdout, deck_stdout) = tokio::io::duplex(1024);
@@ -2657,13 +2694,7 @@ pub(crate) mod tests {
                 let mut response = json!({"type":"response","command":"get_state","id":first["id"],"success":true,"data":{"sessionId":active}}).to_string();
                 response.push('\n');
                 child_stdout.write_all(response.as_bytes()).await.unwrap();
-                let payload = lines.next_line().await.unwrap();
-                if changed {
-                    assert!(payload.is_none());
-                } else {
-                    let payload: Value = serde_json::from_str(&payload.unwrap()).unwrap();
-                    assert_eq!(payload["images"][0]["data"], "AAAA");
-                }
+                assert!(lines.next_line().await.unwrap().is_none());
                 drop(child_stdout);
                 reader.await.unwrap().unwrap();
             };
@@ -2678,6 +2709,26 @@ pub(crate) mod tests {
                 assert!(!sessions.list()[0].busy);
             } else {
                 assert!(result.is_ok());
+                let receipt = sessions.enqueue(
+                    "deck",
+                    json!({"type":"prompt","message":"attached","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}),
+                    target,
+                ).unwrap().unwrap();
+                let mut written = Vec::new();
+                dispatch_command(
+                    &mut written,
+                    &session.state,
+                    &close,
+                    &mut commands.try_recv().unwrap(),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    receipt.await.unwrap(),
+                    Err(DirectError::PinUnsupported)
+                ));
+                assert!(written.is_empty());
+                assert!(!sessions.list()[0].busy);
             }
         }
     }

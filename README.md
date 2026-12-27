@@ -186,16 +186,15 @@ Closing a session uses `DELETE /api/direct/<id>`. Initial startup errors
 appear in the chat.
 
 External clients can discover ready Direct conversations with `GET /api/direct`
-(`{"version":1,"capabilities":{"pinnedDirectPage":true},"sessions":[{"id":"<Direct id>","sessionId":"<omp session id>"}]}`).
+(`{"version":1,"capabilities":{"pinnedDirectPage":false},"sessions":[{"id":"<Direct id>","sessionId":"<omp session id>"}]}`).
 Open a pinned browser link only when `capabilities.pinnedDirectPage` is exactly
 the JSON boolean `true`. Use
 `/direct/{encodeURIComponent(directId)}?sessionId={encodeURIComponent(sessionId)}`,
-encoding the path segment and query value separately. The server serves the
-page only if the named conversation is active. A pinned page stops sending
-and reading if the conversation changes, even if the bridge later returns to
-the same session. Omit `sessionId` for the dashboard's existing follow-the-bridge
-behavior. Pinned requests report a changed conversation with `412`, a switch
-still in progress with `409`, and a missing bridge with `404`.
+encoding the path segment and query value separately. Pinned links are not yet
+available: omp RPC does not support checking the expected conversation as part
+of the operation itself. The deck returns `501` rather than opening an
+unguarded chat. A stale pinned link can be rejected earlier with `412`.
+Omit `sessionId` for the dashboard's existing follow-the-bridge behavior.
 Read `GET /api/direct/<id>/events?after=<cursor>` and send RPC commands with
 `POST /api/direct/<id>/command`. Clients that open a known conversation should
 add `sessionId=<omp session id>` to both requests. The deck refuses those

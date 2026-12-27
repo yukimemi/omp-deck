@@ -18,9 +18,9 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde_json::json;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{borrow::Cow, path::PathBuf};
 use tokio::sync::watch;
 
 type Shared = Arc<dyn Omp>;
@@ -444,23 +444,26 @@ async fn direct_page(
     Query(query): Query<DirectPageQuery>,
 ) -> Response {
     const PAGE: &str = include_str!("direct.html");
-    let page = if let Some(expected) = query.session_id {
-        match state.direct.pin(&id, &expected) {
-            Ok(generation) => Cow::Owned(PAGE.replacen(
-                r#"<meta name="direct-generation" content="">"#,
-                &format!(r#"<meta name="direct-generation" content="{generation}">"#),
-                1,
-            )),
+    if let Some(expected) = query.session_id {
+        let generation = match state.direct.pin(&id, &expected) {
+            Ok(generation) => generation,
             Err(error) => return direct_error(error),
+        };
+        if let Err(error) = state
+            .direct
+            .confirm(&id, Target::Pinned(&expected, generation))
+            .await
+        {
+            return direct_error(error);
         }
-    } else if state.direct.exists(&id) {
-        Cow::Borrowed(PAGE)
-    } else {
+        return direct_error(DirectError::PinUnsupported);
+    }
+    if !state.direct.exists(&id) {
         return plain(StatusCode::NOT_FOUND, "no such Direct session");
-    };
+    }
     (
         [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")],
-        Html(page),
+        Html(PAGE),
     ).into_response()
 }
 
@@ -490,7 +493,7 @@ async fn api_direct_list(State(state): State<AppState>) -> Response {
         Json(json!({
             "version": 1,
             "sessions": sessions,
-            "capabilities": { "pinnedDirectPage": true },
+            "capabilities": { "pinnedDirectPage": false },
         })),
     )
         .into_response()
@@ -508,7 +511,7 @@ struct DirectCursor {
 impl DirectCursor {
     fn target(&self) -> Result<Target<'_>, DirectError> {
         match (self.session_id.as_deref(), self.generation) {
-            (Some(id), Some(generation)) => Ok(Target::Pinned(id, generation)),
+            (Some(_), Some(_)) => Err(DirectError::PinUnsupported),
             (Some(id), None) => Ok(Target::Session(id)),
             (None, None) => Ok(Target::Any),
             (None, Some(_)) => Err(DirectError::Invalid("generation requires sessionId".into())),
@@ -535,6 +538,7 @@ fn direct_error(error: DirectError) -> Response {
     let status = match &error {
         DirectError::NotFound => StatusCode::NOT_FOUND,
         DirectError::ConversationChanged => StatusCode::PRECONDITION_FAILED,
+        DirectError::PinUnsupported => StatusCode::NOT_IMPLEMENTED,
         DirectError::Invalid(_) => StatusCode::BAD_REQUEST,
         DirectError::Unavailable(_) => StatusCode::BAD_GATEWAY,
         DirectError::Busy(_) => StatusCode::CONFLICT,
@@ -567,9 +571,6 @@ async fn api_direct_close(
         Ok(target) => target,
         Err(error) => return direct_error(error),
     };
-    if let Err(e) = state.direct.confirm(&id, target).await {
-        return direct_error(e);
-    }
     match state.direct.close_for(&id, target).await {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => direct_error(e),
@@ -693,14 +694,10 @@ async fn api_direct_to_collab(
     Path(id): Path<String>,
     Query(query): Query<DirectCursor>,
 ) -> Response {
-    let guard = match query.target() {
-        Ok(target) => target,
-        Err(e) => return direct_error(e),
-    };
-    if let Err(e) = state.direct.confirm(&id, guard).await {
-        return direct_error(e);
-    }
-    let target = match state.direct.prepare_switch_for(&id, guard) {
+    let target = match query
+        .target()
+        .and_then(|target| state.direct.prepare_switch_for(&id, target))
+    {
         Ok(target) => target,
         Err(e) => return direct_error(e),
     };
@@ -1560,17 +1557,18 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-            json!({"version":1,"sessions":[],"capabilities":{"pinnedDirectPage":true}})
+            json!({"version":1,"sessions":[],"capabilities":{"pinnedDirectPage":false}})
         );
         assert!(omp.calls.lock().is_empty());
     }
 
     #[tokio::test]
-    async fn pinned_direct_link_stays_bound_across_navigation_and_switches() {
+    async fn pinned_direct_links_check_child_identity_and_fail_closed_without_atomic_rpc() {
         let omp = fixture();
         let direct = Arc::new(DirectSessions::default());
         let id = "bridge/one";
-        crate::direct::tests::route_fixture(&direct, id);
+        let (active, child) = watch::channel("original");
+        let fixture = crate::direct::tests::route_fixture(&direct, id, child);
         let app = router_for(AppState {
             omp: omp.clone(),
             launcher: launcher(Vec::new(), &[]),
@@ -1583,25 +1581,24 @@ mod tests {
         let page = "/direct/bridge%2Fone";
         let pinned = format!("{page}?sessionId=%6Friginal");
         let (status, body) = get(&pinned).await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert!(!body.contains("id=\"composer\""));
         let generation = direct.pin(id, "original").unwrap();
-        assert!(body.contains(&format!(
-            r#"<meta name="direct-generation" content="{generation}">"#
-        )));
         let guard = format!("sessionId=original&generation={generation}");
         let events = format!("/api/direct/bridge%2Fone/events?after=0&{guard}");
-        assert_eq!(get(&events).await.0, StatusCode::OK);
+        assert_eq!(get(&events).await.0, StatusCode::NOT_IMPLEMENTED);
         for invalid in ["", "%FF", "a%2Fb", "original&sessionId=original"] {
             let (status, body) = get(&format!("{page}?sessionId={invalid}")).await;
             assert_eq!(status, StatusCode::BAD_REQUEST);
             assert!(!body.contains("id=\"composer\""));
         }
 
-        crate::direct::tests::route_switch(&direct, id, "next");
+        active.send_replace("next");
+        assert_eq!(direct.list()[0].session_id.as_deref(), Some("original"));
         let (status, body) = get(&pinned).await;
         assert_eq!(status, StatusCode::PRECONDITION_FAILED);
         assert!(!body.contains("id=\"composer\""));
-        assert_eq!(get(&events).await.0, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(get(&events).await.0, StatusCode::NOT_IMPLEMENTED);
         for (method, route, body) in [
             ("POST", "/command", r#"{"type":"get_messages_page"}"#),
             (
@@ -1625,7 +1622,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 call(app.clone(), request).await.0,
-                StatusCode::PRECONDITION_FAILED
+                StatusCode::NOT_IMPLEMENTED
             );
         }
         assert!(omp.calls.lock().is_empty());
@@ -1643,9 +1640,9 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(r#"<meta name="direct-generation" content="">"#));
 
-        crate::direct::tests::route_switch(&direct, id, "original");
-        assert_eq!(get(&pinned).await.0, StatusCode::OK);
-        assert_eq!(get(&events).await.0, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(direct.list()[0].session_id.as_deref(), Some("next"));
+        fixture.abort();
+        assert!(fixture.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
