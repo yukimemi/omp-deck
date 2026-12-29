@@ -461,12 +461,20 @@ impl DirectSessions {
     }
 
     pub async fn close(&self, id: &str) -> Result<(), DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .remove(id)
-            .ok_or(DirectError::NotFound)?;
+        self.close_for(id, None).await
+    }
+
+    pub(crate) async fn close_for(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+    ) -> Result<(), DirectError> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(id).ok_or(DirectError::NotFound)?;
+            session.state.lock().unwrap().check_session(expected)?;
+            sessions.remove(id).expect("session is still listed")
+        };
         session.close.send_replace(true);
         let mut finished = session.finished.clone();
         let completed = finished
@@ -1934,6 +1942,11 @@ mod tests {
             sessions.send_for("direct-1", prompt.clone(), Some("original")),
             Err(DirectError::NotFound)
         ));
+        assert!(matches!(
+            sessions.close_for("direct-1", Some("original")).await,
+            Err(DirectError::NotFound)
+        ));
+        assert!(!*session.close.borrow());
         assert!(receiver.try_recv().is_err());
         sessions
             .send_for("direct-1", prompt, Some("replacement"))

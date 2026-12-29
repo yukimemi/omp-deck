@@ -461,7 +461,7 @@ async fn api_direct_list(State(state): State<AppState>) -> Response {
         .collect();
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({ "version": 1, "sessions": sessions })),
+        Json(json!({ "version": 1, "pinnedPage": true, "sessions": sessions })),
     )
         .into_response()
 }
@@ -513,8 +513,16 @@ async fn api_direct_command(
     }
 }
 
-async fn api_direct_close(State(state): State<AppState>, Path(id): Path<String>) -> Response {
-    match state.direct.close(&id).await {
+async fn api_direct_close(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(target): Query<DirectCursor>,
+) -> Response {
+    match state
+        .direct
+        .close_for(&id, target.session_id.as_deref())
+        .await
+    {
         Ok(()) => StatusCode::ACCEPTED.into_response(),
         Err(e) => direct_error(e),
     }
@@ -1493,7 +1501,7 @@ mod tests {
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-            json!({"version":1,"sessions":[]})
+            json!({"version":1,"pinnedPage":true,"sessions":[]})
         );
         assert!(omp.calls.lock().is_empty());
     }
