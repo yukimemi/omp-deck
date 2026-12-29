@@ -150,6 +150,8 @@ struct SessionState {
     ready: bool,
     error: Option<String>,
     activity: Activity,
+    /// Replay cursor where the current conversation replaced another one.
+    conversation_start: u64,
     /// Set once the session is being handed to a collab process; refuses
     /// further commands so nothing starts between the idle check and close.
     switching: bool,
@@ -244,6 +246,7 @@ impl DirectSessions {
             ready: false,
             error: None,
             activity: Activity::default(),
+            conversation_start: 0,
             switching: false,
             pending_commands: vec![PendingCommand {
                 kind: "get_state".into(),
@@ -323,7 +326,9 @@ impl DirectSessions {
             .ok_or(DirectError::NotFound)?;
         let state = session.state.lock().unwrap();
         state.check_session(expected)?;
-        let (frames, cursor, reset) = state.replay.since(after);
+        // The replay buffer belongs to the process, so it can still hold an earlier conversation.
+        let start = expected.map_or(0, |_| state.conversation_start);
+        let (frames, cursor, reset) = state.replay.since(after, start);
         Ok(Events {
             frames,
             cursor,
@@ -461,12 +466,20 @@ impl DirectSessions {
     }
 
     pub async fn close(&self, id: &str) -> Result<(), DirectError> {
-        let session = self
-            .sessions
-            .lock()
-            .unwrap()
-            .remove(id)
-            .ok_or(DirectError::NotFound)?;
+        self.close_for(id, None).await
+    }
+
+    pub(crate) async fn close_for(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+    ) -> Result<(), DirectError> {
+        let session = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let session = sessions.get(id).ok_or(DirectError::NotFound)?;
+            session.state.lock().unwrap().check_session(expected)?;
+            sessions.remove(id).expect("session is still listed")
+        };
         session.close.send_replace(true);
         let mut finished = session.finished.clone();
         let completed = finished
@@ -711,18 +724,23 @@ impl Replay {
         }
     }
 
-    fn since(&self, after: u64) -> (Vec<Frame>, u64, bool) {
+    /// Frames recorded after `after`, or everything still held when it cannot
+    /// be continued. Never returns frames recorded up to `start`; a client that
+    /// was still reading those has missed some and must restore its history.
+    fn since(&self, after: u64, start: u64) -> (Vec<Frame>, u64, bool) {
+        let skipped = after > 0 && after < start;
+        let after = after.max(start);
         let oldest = self
             .frames
             .front()
             .map_or(self.cursor + 1, |frame| frame.first_cursor);
-        let reset = after < oldest - 1 || after > self.cursor;
+        let reset = skipped || after < oldest - 1 || after > self.cursor;
         let mut frames = Vec::new();
         if reset {
             let mut pending: Vec<_> = self
                 .pending
                 .values()
-                .filter(|frame| frame.cursor < oldest)
+                .filter(|frame| frame.cursor > start && frame.cursor < oldest)
                 .collect();
             pending.sort_unstable_by_key(|frame| frame.cursor);
             frames.extend(pending.into_iter().map(|frame| frame.frame.clone()));
@@ -730,7 +748,7 @@ impl Replay {
         frames.extend(
             self.frames
                 .iter()
-                .filter(|frame| reset || frame.cursor > after)
+                .filter(|frame| frame.cursor > if reset { start } else { after })
                 .filter(|frame| {
                     frame.dialog_id.as_ref().is_none_or(|id| {
                         self.pending
@@ -969,6 +987,8 @@ struct StateModel {
 struct Activity {
     session_id: Option<String>,
     session_name: Option<String>,
+    /// Conversation switches omp has confirmed.
+    switches: u64,
     streaming: bool,
     unsettled: bool,
     compacting: bool,
@@ -1014,6 +1034,18 @@ fn text(value: &Value, name: &str) -> Option<String> {
 }
 
 impl SessionState {
+    /// Apply the frame that was just recorded.
+    fn apply(&mut self, frame: &Value) {
+        let previous = self.activity.session_id.clone();
+        let switches = self.activity.switches;
+        self.activity.apply(frame);
+        if self.activity.switches != switches
+            || previous.is_some() && self.activity.session_id != previous
+        {
+            self.conversation_start = self.replay.cursor;
+        }
+    }
+
     fn check_session(&self, expected: Option<&str>) -> Result<(), DirectError> {
         if let Some(expected) = expected {
             if self.pending_commands.iter().any(|command| {
@@ -1061,6 +1093,7 @@ impl Activity {
                     {
                         self.session_id = None;
                         self.session_name = None;
+                        self.switches += 1;
                     }
                     _ => {}
                 }
@@ -1223,7 +1256,7 @@ async fn read_stdout(
                 .as_ref()
                 .and_then(|value| flag(&value["data"], "agentInvoked"));
             if let Some(tracked) = tracked {
-                state.activity.apply(&tracked);
+                state.apply(&tracked);
                 if kind == "prompt_result" {
                     state.prompt_result(tracked["id"].as_str());
                 }
@@ -1503,15 +1536,15 @@ mod tests {
             assert!(key.is_some());
             replay.push(frame, None, key).unwrap();
         }
-        let (frames, cursor, reset) = replay.since(0);
+        let (frames, cursor, reset) = replay.since(0, 0);
         assert_eq!(cursor, 2);
         assert!(!reset);
         assert_eq!(decoded(&frames), decoded(&[latest]));
         replay
             .push(frame(json!({"type":"message_end"})), None, None)
             .unwrap();
-        assert!(replay.since(0).2);
-        assert!(!replay.since(2).2);
+        assert!(replay.since(0, 0).2);
+        assert!(!replay.since(2, 0).2);
     }
 
     #[test]
@@ -1526,7 +1559,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (frames, cursor, reset) = replay.since(0);
+        let (frames, cursor, reset) = replay.since(0, 0);
         assert_eq!(cursor, 3);
         assert!(reset);
         assert_eq!(
@@ -1536,13 +1569,13 @@ mod tests {
                 json!({"type": "event", "sequence": 3})
             ]
         );
-        let (frames, _, reset) = replay.since(2);
+        let (frames, _, reset) = replay.since(2, 0);
         assert!(!reset);
         assert_eq!(
             decoded(&frames),
             vec![json!({"type": "event", "sequence": 3})]
         );
-        assert!(replay.since(9).2);
+        assert!(replay.since(9, 0).2);
     }
 
     #[test]
@@ -1554,11 +1587,11 @@ mod tests {
             .push(frame(dialog.clone()), Some("ask".into()), None)
             .unwrap();
         replay.push(frame(event.clone()), None, None).unwrap();
-        let (frames, _, reset) = replay.since(0);
+        let (frames, _, reset) = replay.since(0, 0);
         assert!(reset);
         assert_eq!(decoded(&frames), vec![dialog, event.clone()]);
         assert!(replay.resolve_dialog("ask"));
-        assert_eq!(decoded(&replay.since(0).0), vec![event]);
+        assert_eq!(decoded(&replay.since(0, 0).0), vec![event]);
     }
 
     #[test]
@@ -1883,6 +1916,7 @@ mod tests {
             ready: true,
             error: None,
             activity: Activity::default(),
+            conversation_start: 0,
             switching: false,
             pending_commands: Vec::new(),
             dialog_writes: 0,
@@ -1934,6 +1968,11 @@ mod tests {
             sessions.send_for("direct-1", prompt.clone(), Some("original")),
             Err(DirectError::NotFound)
         ));
+        assert!(matches!(
+            sessions.close_for("direct-1", Some("original")).await,
+            Err(DirectError::NotFound)
+        ));
+        assert!(!*session.close.borrow());
         assert!(receiver.try_recv().is_err());
         sessions
             .send_for("direct-1", prompt, Some("replacement"))
@@ -1941,6 +1980,55 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&receiver.try_recv().unwrap().bytes).unwrap()["message"],
             "hello"
+        );
+    }
+
+    #[test]
+    fn bound_clients_do_not_replay_an_earlier_conversation() {
+        let sessions = DirectSessions::default();
+        let _receiver = idle_session(&sessions, "direct-1", Some("a"), false);
+        let session = sessions.sessions.lock().unwrap()["direct-1"].clone();
+        let push = |frame: Value| {
+            let mut state = session.state.lock().unwrap();
+            let raw = Frame::from_json(frame.to_string()).unwrap();
+            state.replay.push(raw, None, None).unwrap();
+            state.apply(&frame);
+        };
+        let replay = |after, expected, resets| {
+            let events = sessions.events_for("direct-1", after, expected).unwrap();
+            assert_eq!(events.reset, resets);
+            events
+                .frames
+                .iter()
+                .map(|frame| serde_json::from_str::<Value>(frame.text()).unwrap()["type"].clone())
+                .collect::<Vec<_>>()
+        };
+        let replayed = |after, expected| replay(after, expected, false);
+        push(json!({"type":"message_from_a"}));
+        assert_eq!(replayed(0, Some("a")), ["message_from_a"]);
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(
+            json!({"type":"response","command":"get_state","success":true,"data":{"sessionId":"b"}}),
+        );
+        push(json!({"type":"message_from_b"}));
+        assert_eq!(replayed(0, Some("b")), ["response", "message_from_b"]);
+        assert_eq!(replayed(3, Some("b")), ["message_from_b"]);
+        for after in [1, 99] {
+            assert_eq!(
+                replay(after, Some("b"), true),
+                ["response", "message_from_b"]
+            );
+        }
+        assert_eq!(replayed(0, None).len(), 4);
+        // Two switches in a row, before omp reports the ID of the first.
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(json!({"type":"message_from_c"}));
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(json!({"type":"message_from_d"}));
+        push(json!({"type":"session_info_update","info":{"sessionId":"d"}}));
+        assert_eq!(
+            replayed(0, Some("d")),
+            ["message_from_d", "session_info_update"]
         );
     }
 

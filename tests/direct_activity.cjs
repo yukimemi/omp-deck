@@ -48,36 +48,122 @@ class Node {
   scrollIntoView() { this.scrolledIntoView = true; }
 }
 
-function chat() {
+function chat(search = '') {
   const nodes = new Map();
   const get = id => {
     if (!nodes.has(id)) nodes.set(id, new Node('div'));
     return nodes.get(id);
   };
   get('draft').value = '';
-  const responses = [];
+  const responses = [], paths = [];
   const ui = vm.runInNewContext(script + `
-    return { frameEvent, replaceHistory, applyState, poll, notice, clearNotice };
+    return { frameEvent, replaceHistory, applyState, poll, notice, clearNotice, post };
   })()`, {
     document: { hidden: false, getElementById: get, createElement: tag => new Node(tag) },
-    location: { pathname: '/direct/test' },
+    location: { pathname: '/direct/test', search },
+    URLSearchParams,
     setTimeout: () => 1,
     clearTimeout: () => {},
     AbortController,
     dismissDialog: () => {},
     showNextDialog: () => {},
-    fetch: async () => {
+    fetch: async path => {
+      paths.push(path);
       const next = responses.shift();
       if (next instanceof Error) throw next;
       assert.ok(next, 'unexpected poll');
+      if (next.status) return { ok: false, status: next.status, text: async () => 'refused' };
       return { ok: true, json: async () => next };
     },
   });
   const poll = async data => { responses.push(data); await ui.poll(); };
   const frame = (type, id, fields = {}) => ui.frameEvent({ type, toolCallId: id, toolName: 'bash', ...fields });
   const headings = id => get(id).children.map(node => node.children[0]?.textContent ?? node.textContent);
-  return { ...ui, get, frame, headings, poll };
+  return { ...ui, get, frame, headings, poll, responses, paths };
 }
+
+test('a linked page names its conversation in every request and ends once another one opens', async () => {
+  const ui = chat('?sessionId=chat%2F1');
+  await ui.poll({ alive: true, ready: false, cursor: 7, frames: [] });
+  ui.responses.push({});
+  await ui.post({ type: 'abort' });
+  await ui.poll({ status: 409 });
+  assert.deepEqual(ui.headings('activity'), []);
+  await ui.poll({ status: 404 });
+  assert.deepEqual(ui.paths, [
+    '/api/direct/test/events?after=0&sessionId=chat%2F1',
+    '/api/direct/test/command?sessionId=chat%2F1',
+    '/api/direct/test/events?after=7&sessionId=chat%2F1',
+    '/api/direct/test/events?after=7&sessionId=chat%2F1',
+  ]);
+  assert.match(ui.get('draft-status').textContent, /no longer open/);
+  assert.equal(ui.get('send').disabled, true);
+});
+
+test('a linked page refuses to switch conversations and reports its own close as an end', async () => {
+  const nodes = new Map(), handlers = {}, sent = [];
+  let timers = [], closed = false;
+  const get = id => {
+    if (!nodes.has(id)) {
+      nodes.set(id, Object.assign(new Node('div'), {
+        value: '',
+        addEventListener: (type, fn) => { handlers[id + ':' + type] = fn; },
+        close() {},
+      }));
+    }
+    return nodes.get(id);
+  };
+  vm.runInNewContext(page.slice(page.indexOf('(() => {'), page.lastIndexOf('</script>')), {
+    document: {
+      hidden: false,
+      getElementById: get,
+      createElement: tag => Object.assign(new Node(tag), { addEventListener() {} }),
+      addEventListener() {},
+    },
+    window: { addEventListener() {} },
+    location: { pathname: '/direct/test', search: '?sessionId=chat-1' },
+    URLSearchParams,
+    AbortController,
+    confirm: message => message.startsWith('Close'),
+    setTimeout: (fn, delay) => { if (delay <= 1500) timers.push(fn); return 1; },
+    clearTimeout: () => {},
+    fetch: async (path, { method = 'GET', body } = {}) => {
+      if (method !== 'GET') sent.push(body ? JSON.parse(body).type : method + ' ' + path);
+      if (method === 'DELETE') closed = true;
+      else if (closed) return { ok: false, status: 404, text: async () => 'gone' };
+      return { ok: true, json: async () => ({ alive: true, ready: true, cursor: 1, frames: [] }) };
+    },
+  });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const poll = async () => { const next = timers.at(-1); timers = []; next(); await settle(); };
+  await settle();
+  await poll();
+  sent.length = 0;
+  for (const text of ['/new', '/clear', '/resume other']) {
+    get('draft').value = text;
+    get('draft-status').textContent = '';
+    handlers['draft:input']();
+    assert.equal(get('send').disabled, false);
+    await handlers['composer:submit']({ preventDefault() {} });
+    assert.match(get('draft-status').textContent, /linked to one conversation/);
+    assert.equal(get('draft').value, text);
+  }
+  assert.deepEqual(sent, []);
+  get('draft-status').textContent = '';
+  await handlers['close:click']();
+  await poll();
+  assert.deepEqual(sent, ['DELETE /api/direct/test?sessionId=chat-1']);
+  assert.equal(get('status').textContent, 'Session ended');
+  assert.equal(get('draft-status').textContent, '');
+});
+
+test('a page without a linked conversation sends no session ID', async () => {
+  const ui = chat();
+  await ui.poll({ alive: true, ready: false, cursor: 0, frames: [] });
+  ui.responses.push({});
+  await ui.post({ type: 'abort' });
+  assert.deepEqual(ui.paths, ['/api/direct/test/events?after=0', '/api/direct/test/command']);
+});
 
 test('successful and failed tools are archived and a late update cannot resurrect either', () => {
   const ui = chat();
