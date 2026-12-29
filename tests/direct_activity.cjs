@@ -100,6 +100,129 @@ test('a linked page names its conversation in every request and ends once anothe
   assert.equal(ui.get('send').disabled, true);
 });
 
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+// The whole page script against a fake deck, for behavior that starts at the composer.
+function linkedPage() {
+  const nodes = new Map(), handlers = {}, requests = [], frames = [];
+  let timers = [];
+  const get = id => {
+    if (!nodes.has(id)) {
+      const node = new Node('div');
+      Object.assign(node, {
+        value: '',
+        addEventListener: (type, fn) => { handlers[id + ':' + type] = fn; },
+        close() { this.open = false; },
+        showModal() { this.open = true; },
+      });
+      nodes.set(id, node);
+    }
+    return nodes.get(id);
+  };
+  const ui = { get, gone: false, requests, replaced: [], frames, commands: [] };
+  const window = {
+    addEventListener() {},
+    history: { replaceState: (_, __, path) => ui.replaced.push(path) },
+  };
+  vm.runInNewContext(page.slice(page.indexOf('(() => {'), page.lastIndexOf('</script>')), {
+    document: {
+      hidden: false,
+      getElementById: get,
+      createElement: tag => Object.assign(new Node(tag), { addEventListener() {} }),
+      addEventListener() {},
+    },
+    window,
+    location: { pathname: '/direct/test', search: '?sessionId=chat-1' },
+    URLSearchParams,
+    AbortController,
+    setTimeout: (fn, delay) => { timers.push({ fn, delay }); return timers.length; },
+    clearTimeout: () => {},
+    fetch: async (path, options = {}) => {
+      const route = path.replace('/api/direct/test', '');
+      requests.push((options.method || 'GET') + ' ' + route.replace(/after=\d+&?/, ''));
+      if (options.method === 'POST') {
+        const command = JSON.parse(options.body);
+        ui.commands.push(command);
+        const data = { get_state: { isSettled: true }, get_messages: { messages: [] } }[command.type];
+        if (data) frames.push({ type: 'response', id: command.id, command: command.type, success: true, data });
+        return { ok: true };
+      }
+      if (ui.gone && route.includes('sessionId=')) return { ok: false, status: 404, text: async () => 'gone' };
+      return { ok: true, json: async () => ({ alive: true, ready: true, cursor: 1, frames: frames.splice(0) }) };
+    },
+  });
+  ui.poll = async () => {
+    const due = timers.filter(timer => timer.delay <= 1500);
+    timers = timers.filter(timer => timer.delay > 1500);
+    requests.length = 0;
+    due.at(-1).fn();
+    await settle();
+  };
+  ui.expire = async () => {
+    for (const timer of timers) if (timer.delay === 120000) timer.fn();
+    timers = timers.filter(timer => timer.delay !== 120000);
+    await settle();
+  };
+  ui.send = async text => {
+    get('draft').value = text;
+    handlers['draft:input']();
+    requests.length = 0;
+    handlers['composer:submit']({ preventDefault() {} });
+    await settle();
+  };
+  return ui;
+}
+
+async function startSwitch() {
+  const ui = linkedPage();
+  await settle();
+  for (let i = 0; i < 4; i++) await ui.poll();
+  await ui.send('/new');
+  assert.deepEqual(ui.requests, ['POST /command?sessionId=chat-1']);
+  const command = ui.commands.at(-1);
+  assert.equal(command.type, 'new_session');
+  const reply = data => ui.frames.push({ type: 'response', id: command.id, command: 'new_session', success: true, data });
+  return { ui, reply };
+}
+
+test('a switch from the linked page unlinks it only once omp confirms', async () => {
+  const { ui, reply } = await startSwitch();
+  await ui.poll();
+  assert.deepEqual(ui.requests, ['GET /events?']);
+  assert.deepEqual(ui.replaced, []);
+  ui.gone = true;
+  reply({ cancelled: false });
+  await ui.poll();
+  assert.deepEqual(ui.replaced, ['/direct/test']);
+  assert.ok(ui.requests.slice(1).length && ui.requests.slice(1).every(path => path === 'POST /command'), String(ui.requests));
+  await ui.poll();
+  assert.equal(ui.requests[0], 'GET /events?');
+  assert.notEqual(ui.get('status').textContent, 'Session ended');
+});
+
+test('a cancelled switch keeps the page linked and its draft', async () => {
+  const { ui, reply } = await startSwitch();
+  reply({ cancelled: true });
+  await ui.poll();
+  await ui.poll();
+  assert.equal(ui.requests[0], 'GET /events?sessionId=chat-1');
+  assert.deepEqual(ui.replaced, []);
+  assert.equal(ui.get('draft').value, '/new');
+});
+
+test('a switch without a reply keeps the link, so an unknown conversation ends the page', async () => {
+  const { ui } = await startSwitch();
+  ui.gone = true;
+  await ui.poll();
+  assert.notEqual(ui.get('status').textContent, 'Session ended');
+  await ui.expire();
+  await ui.poll();
+  assert.equal(ui.requests[0], 'GET /events?sessionId=chat-1');
+  assert.equal(ui.get('status').textContent, 'Session ended');
+  assert.match(ui.get('draft-status').textContent, /no longer open/);
+  assert.equal(ui.get('draft').value, '/new');
+});
+
 test('a page without a linked conversation sends no session ID', async () => {
   const ui = chat();
   await ui.poll({ alive: true, ready: false, cursor: 0, frames: [] });

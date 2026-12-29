@@ -150,6 +150,8 @@ struct SessionState {
     ready: bool,
     error: Option<String>,
     activity: Activity,
+    /// Replay cursor where the current conversation replaced another one.
+    conversation_start: u64,
     /// Set once the session is being handed to a collab process; refuses
     /// further commands so nothing starts between the idle check and close.
     switching: bool,
@@ -244,6 +246,7 @@ impl DirectSessions {
             ready: false,
             error: None,
             activity: Activity::default(),
+            conversation_start: 0,
             switching: false,
             pending_commands: vec![PendingCommand {
                 kind: "get_state".into(),
@@ -323,6 +326,12 @@ impl DirectSessions {
             .ok_or(DirectError::NotFound)?;
         let state = session.state.lock().unwrap();
         state.check_session(expected)?;
+        // The replay buffer belongs to the process, so it can still hold an earlier conversation.
+        let after = if expected.is_some() {
+            after.max(state.conversation_start)
+        } else {
+            after
+        };
         let (frames, cursor, reset) = state.replay.since(after);
         Ok(Events {
             frames,
@@ -1022,6 +1031,15 @@ fn text(value: &Value, name: &str) -> Option<String> {
 }
 
 impl SessionState {
+    /// Apply the frame that was just recorded.
+    fn apply(&mut self, frame: &Value) {
+        let previous = self.activity.session_id.clone();
+        self.activity.apply(frame);
+        if previous.is_some() && self.activity.session_id != previous {
+            self.conversation_start = self.replay.cursor;
+        }
+    }
+
     fn check_session(&self, expected: Option<&str>) -> Result<(), DirectError> {
         if let Some(expected) = expected {
             if self.pending_commands.iter().any(|command| {
@@ -1231,7 +1249,7 @@ async fn read_stdout(
                 .as_ref()
                 .and_then(|value| flag(&value["data"], "agentInvoked"));
             if let Some(tracked) = tracked {
-                state.activity.apply(&tracked);
+                state.apply(&tracked);
                 if kind == "prompt_result" {
                     state.prompt_result(tracked["id"].as_str());
                 }
@@ -1891,6 +1909,7 @@ mod tests {
             ready: true,
             error: None,
             activity: Activity::default(),
+            conversation_start: 0,
             switching: false,
             pending_commands: Vec::new(),
             dialog_writes: 0,
@@ -1955,6 +1974,38 @@ mod tests {
             serde_json::from_slice::<Value>(&receiver.try_recv().unwrap().bytes).unwrap()["message"],
             "hello"
         );
+    }
+
+    #[test]
+    fn bound_clients_do_not_replay_an_earlier_conversation() {
+        let sessions = DirectSessions::default();
+        let _receiver = idle_session(&sessions, "direct-1", Some("a"), false);
+        let session = sessions.sessions.lock().unwrap()["direct-1"].clone();
+        let push = |frame: Value| {
+            let mut state = session.state.lock().unwrap();
+            let raw = Frame::from_json(frame.to_string()).unwrap();
+            state.replay.push(raw, None, None).unwrap();
+            state.apply(&frame);
+        };
+        let replayed = |after, expected| {
+            let events = sessions.events_for("direct-1", after, expected).unwrap();
+            assert!(!events.reset);
+            events
+                .frames
+                .iter()
+                .map(|frame| serde_json::from_str::<Value>(frame.text()).unwrap()["type"].clone())
+                .collect::<Vec<_>>()
+        };
+        push(json!({"type":"message_from_a"}));
+        assert_eq!(replayed(0, Some("a")), ["message_from_a"]);
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(
+            json!({"type":"response","command":"get_state","success":true,"data":{"sessionId":"b"}}),
+        );
+        push(json!({"type":"message_from_b"}));
+        assert_eq!(replayed(0, Some("b")), ["response", "message_from_b"]);
+        assert_eq!(replayed(3, Some("b")), ["message_from_b"]);
+        assert_eq!(replayed(0, None).len(), 4);
     }
 
     #[tokio::test]

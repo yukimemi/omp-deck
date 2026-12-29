@@ -142,7 +142,7 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   const api = '/api/direct/' + encodeURIComponent(decodeURIComponent(id));
   const key = 'omp-deck.direct.' + id;
   // A link that names a conversation stays on it; any other page follows the Direct process.
-  let pin = new URLSearchParams(location.search).get('sessionId') || '';
+  let pin = new URLSearchParams(location.search).get('sessionId') || '', leaving = false;
   const nonce = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   let nextId = 0, cursor = 0, alive = false, rpcReady = false, connected = false, exited = false;
   let polling = false, pollTimer, started = false, syncing = false, syncAgain = false;
@@ -248,13 +248,15 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
       return options.method ? null : await r.json();
     } finally { clearTimeout(timer); }
   }
-  function url(path, query = {}) {
+  // While this page switches conversations, its reply and dialogs belong to neither the old ID nor a known new one.
+  const link = () => leaving ? '' : pin;
+  function url(path, query = {}, sessionId = pin) {
     const params = new URLSearchParams(query);
-    if (pin) params.set('sessionId', pin);
+    if (sessionId) params.set('sessionId', sessionId);
     const search = params.toString();
     return api + path + (search && '?' + search);
   }
-  const post = command => http(url('/command'), {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(command)});
+  const post = command => http(url('/command', {}, command.type === 'extension_ui_response' ? link() : pin), {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(command)});
   function finishRequest(id, error, data) {
     const entry = pending.get(id);
     if (!entry) return;
@@ -611,10 +613,10 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
   async function poll() {
     if (polling || document.hidden || exited) return;
     polling = true;
-    const requested = pin;
+    const requested = link();
     const thread = $('thread'); const atBottom = thread.scrollHeight - thread.scrollTop - thread.clientHeight < 80;
     try {
-      const data = await http(url('/events', {after: cursor}));
+      const data = await http(url('/events', {after: cursor}, requested));
       const recoveringRequests = data.reset ? Array.from(pending.keys()) : [];
       const reconnected = !connected;
       connected = true; alive = !!data.alive; rpcReady = !!data.ready;
@@ -650,10 +652,10 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     } catch (e) {
       connected = false;
       retireRunningTools();
-      if ((e.status === 404 || e.status === 410) && requested === pin) {
-        const reason = pin ? 'The linked conversation is no longer open in this Direct session. Open it again from the dashboard.' : 'Direct session not found.';
+      if ((e.status === 404 || e.status === 410) && requested === link()) {
+        const reason = requested ? 'The linked conversation is no longer open in this Direct session. Open it again from the dashboard.' : 'Direct session not found.';
         endSession(reason);
-        if (pin) say(reason, true);
+        if (requested) say(reason, true);
       }
     } finally {
       polling = false; updateControls(); schedulePoll(connected ? 350 : 1500);
@@ -823,24 +825,24 @@ dialog h2 { font-size: 1.1rem; margin: 0 0 .6rem; overflow-wrap: anywhere; }
     if (!command) command = {type: 'prompt', message: ticket.text, streamingBehavior: $('delivery').value, ...(ticket.images.length ? {images: ticket.images.map(({type,mimeType,data}) => ({type,mimeType,data}))} : {})};
     submitting = true; say('Awaiting RPC acknowledgement…'); updateControls();
     store('.pending', '1');
-    const linked = pin;
+    leaving = transition;
     try {
-      const reply = request(command, {
+      const data = await request(command, {
         timeout: command.type === 'compact' ? 600000 : 120000,
         ...(command.type === 'prompt' ? {ticket} : {}),
-        ...(transition ? {apply: data => { if (!data?.cancelled) { clearView(); syncHistory(); } }} : {})
+        ...(transition ? {apply: data => {
+          if (data?.cancelled) return;
+          if (pin) { pin = ''; window.history.replaceState(null, '', location.pathname); }
+          clearView(); syncHistory();
+        }} : {})
       });
-      // The switch itself was sent for the linked conversation; follow the user to the next one.
-      if (transition) pin = '';
-      const data = await reply;
-      if (data?.cancelled) { pin = linked; say('Command cancelled. Draft kept.'); }
-      else { if (transition && linked) window.history.replaceState(null, '', location.pathname); consumeDraft(ticket); say(''); if (!transition && (command.type !== 'prompt' || data?.agentInvoked === false)) refreshState(); }
+      if (data?.cancelled) say('Command cancelled. Draft kept.');
+      else { consumeDraft(ticket); say(''); if (!transition && (command.type !== 'prompt' || data?.agentInvoked === false)) refreshState(); }
       store('.pending', '');
     } catch (e) {
-      pin = linked;
       say(e.message + ' — draft kept.', true);
       for (const [requestId, saved] of promptTickets) if (saved === ticket && !saved.accepted) promptTickets.delete(requestId);
-    } finally { submitting = false; updateControls(); }
+    } finally { submitting = false; leaving = false; updateControls(); }
   }
   $('composer').addEventListener('submit', submit);
   $('draft').addEventListener('keydown', event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); $('composer').requestSubmit(); } });
