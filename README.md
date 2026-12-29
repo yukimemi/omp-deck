@@ -196,10 +196,10 @@ matches. Discovery does not query or require Collab.
 To open a conversation in the browser, link to
 `/direct/<id>?sessionId=<omp session id>`. That page sends the ID with every
 request, so it stops with a message instead of showing or writing to another
-conversation once the Direct process has moved on. Switching conversations from
-the page itself (`/new`, `/clear`, `/resume <id>`) drops the ID and follows the
-process, like a dashboard link. Discovery reports `"pinnedPage": true`; decks
-without that field ignore the ID.
+conversation once the Direct process has moved on. It also refuses to switch
+conversations itself (`/new`, `/clear`, `/resume <id>`): open the chat from the
+dashboard for that. Discovery reports `"pinnedPage": true`; decks without that
+field ignore the ID.
 
 A running deck also registers its URL under `~/.omp-deck/listeners/` for opt-in local clients:
 one `<pid>-<random>.url` file per deck, holding a single `http://<host>:<port>` line.

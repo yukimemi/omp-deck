@@ -327,12 +327,8 @@ impl DirectSessions {
         let state = session.state.lock().unwrap();
         state.check_session(expected)?;
         // The replay buffer belongs to the process, so it can still hold an earlier conversation.
-        let after = if expected.is_some() {
-            after.max(state.conversation_start)
-        } else {
-            after
-        };
-        let (frames, cursor, reset) = state.replay.since(after);
+        let start = expected.map_or(0, |_| state.conversation_start);
+        let (frames, cursor, reset) = state.replay.since(after, start);
         Ok(Events {
             frames,
             cursor,
@@ -728,7 +724,10 @@ impl Replay {
         }
     }
 
-    fn since(&self, after: u64) -> (Vec<Frame>, u64, bool) {
+    /// Frames recorded after `after`, or everything still held when it cannot
+    /// be continued. Never returns frames recorded up to `start`.
+    fn since(&self, after: u64, start: u64) -> (Vec<Frame>, u64, bool) {
+        let after = after.max(start);
         let oldest = self
             .frames
             .front()
@@ -739,7 +738,7 @@ impl Replay {
             let mut pending: Vec<_> = self
                 .pending
                 .values()
-                .filter(|frame| frame.cursor < oldest)
+                .filter(|frame| frame.cursor > start && frame.cursor < oldest)
                 .collect();
             pending.sort_unstable_by_key(|frame| frame.cursor);
             frames.extend(pending.into_iter().map(|frame| frame.frame.clone()));
@@ -747,7 +746,7 @@ impl Replay {
         frames.extend(
             self.frames
                 .iter()
-                .filter(|frame| reset || frame.cursor > after)
+                .filter(|frame| frame.cursor > if reset { start } else { after })
                 .filter(|frame| {
                     frame.dialog_id.as_ref().is_none_or(|id| {
                         self.pending
@@ -1529,15 +1528,15 @@ mod tests {
             assert!(key.is_some());
             replay.push(frame, None, key).unwrap();
         }
-        let (frames, cursor, reset) = replay.since(0);
+        let (frames, cursor, reset) = replay.since(0, 0);
         assert_eq!(cursor, 2);
         assert!(!reset);
         assert_eq!(decoded(&frames), decoded(&[latest]));
         replay
             .push(frame(json!({"type":"message_end"})), None, None)
             .unwrap();
-        assert!(replay.since(0).2);
-        assert!(!replay.since(2).2);
+        assert!(replay.since(0, 0).2);
+        assert!(!replay.since(2, 0).2);
     }
 
     #[test]
@@ -1552,7 +1551,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let (frames, cursor, reset) = replay.since(0);
+        let (frames, cursor, reset) = replay.since(0, 0);
         assert_eq!(cursor, 3);
         assert!(reset);
         assert_eq!(
@@ -1562,13 +1561,13 @@ mod tests {
                 json!({"type": "event", "sequence": 3})
             ]
         );
-        let (frames, _, reset) = replay.since(2);
+        let (frames, _, reset) = replay.since(2, 0);
         assert!(!reset);
         assert_eq!(
             decoded(&frames),
             vec![json!({"type": "event", "sequence": 3})]
         );
-        assert!(replay.since(9).2);
+        assert!(replay.since(9, 0).2);
     }
 
     #[test]
@@ -1580,11 +1579,11 @@ mod tests {
             .push(frame(dialog.clone()), Some("ask".into()), None)
             .unwrap();
         replay.push(frame(event.clone()), None, None).unwrap();
-        let (frames, _, reset) = replay.since(0);
+        let (frames, _, reset) = replay.since(0, 0);
         assert!(reset);
         assert_eq!(decoded(&frames), vec![dialog, event.clone()]);
         assert!(replay.resolve_dialog("ask"));
-        assert_eq!(decoded(&replay.since(0).0), vec![event]);
+        assert_eq!(decoded(&replay.since(0, 0).0), vec![event]);
     }
 
     #[test]
@@ -1989,7 +1988,7 @@ mod tests {
         };
         let replayed = |after, expected| {
             let events = sessions.events_for("direct-1", after, expected).unwrap();
-            assert!(!events.reset);
+            assert_eq!(events.reset, after > events.cursor);
             events
                 .frames
                 .iter()
@@ -2005,6 +2004,7 @@ mod tests {
         push(json!({"type":"message_from_b"}));
         assert_eq!(replayed(0, Some("b")), ["response", "message_from_b"]);
         assert_eq!(replayed(3, Some("b")), ["message_from_b"]);
+        assert_eq!(replayed(99, Some("b")), ["response", "message_from_b"]);
         assert_eq!(replayed(0, None).len(), 4);
     }
 
