@@ -985,6 +985,8 @@ struct StateModel {
 struct Activity {
     session_id: Option<String>,
     session_name: Option<String>,
+    /// Conversation switches omp has confirmed.
+    switches: u64,
     streaming: bool,
     unsettled: bool,
     compacting: bool,
@@ -1033,8 +1035,11 @@ impl SessionState {
     /// Apply the frame that was just recorded.
     fn apply(&mut self, frame: &Value) {
         let previous = self.activity.session_id.clone();
+        let switches = self.activity.switches;
         self.activity.apply(frame);
-        if previous.is_some() && self.activity.session_id != previous {
+        if self.activity.switches != switches
+            || previous.is_some() && self.activity.session_id != previous
+        {
             self.conversation_start = self.replay.cursor;
         }
     }
@@ -1086,6 +1091,7 @@ impl Activity {
                     {
                         self.session_id = None;
                         self.session_name = None;
+                        self.switches += 1;
                     }
                     _ => {}
                 }
@@ -2006,6 +2012,16 @@ mod tests {
         assert_eq!(replayed(3, Some("b")), ["message_from_b"]);
         assert_eq!(replayed(99, Some("b")), ["response", "message_from_b"]);
         assert_eq!(replayed(0, None).len(), 4);
+        // Two switches in a row, before omp reports the ID of the first.
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(json!({"type":"message_from_c"}));
+        push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
+        push(json!({"type":"message_from_d"}));
+        push(json!({"type":"session_info_update","info":{"sessionId":"d"}}));
+        assert_eq!(
+            replayed(0, Some("d")),
+            ["message_from_d", "session_info_update"]
+        );
     }
 
     #[tokio::test]
