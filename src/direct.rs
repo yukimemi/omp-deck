@@ -725,14 +725,16 @@ impl Replay {
     }
 
     /// Frames recorded after `after`, or everything still held when it cannot
-    /// be continued. Never returns frames recorded up to `start`.
+    /// be continued. Never returns frames recorded up to `start`; a client that
+    /// was still reading those has missed some and must restore its history.
     fn since(&self, after: u64, start: u64) -> (Vec<Frame>, u64, bool) {
+        let skipped = after > 0 && after < start;
         let after = after.max(start);
         let oldest = self
             .frames
             .front()
             .map_or(self.cursor + 1, |frame| frame.first_cursor);
-        let reset = after < oldest - 1 || after > self.cursor;
+        let reset = skipped || after < oldest - 1 || after > self.cursor;
         let mut frames = Vec::new();
         if reset {
             let mut pending: Vec<_> = self
@@ -1992,15 +1994,16 @@ mod tests {
             state.replay.push(raw, None, None).unwrap();
             state.apply(&frame);
         };
-        let replayed = |after, expected| {
+        let replay = |after, expected, resets| {
             let events = sessions.events_for("direct-1", after, expected).unwrap();
-            assert_eq!(events.reset, after > events.cursor);
+            assert_eq!(events.reset, resets);
             events
                 .frames
                 .iter()
                 .map(|frame| serde_json::from_str::<Value>(frame.text()).unwrap()["type"].clone())
                 .collect::<Vec<_>>()
         };
+        let replayed = |after, expected| replay(after, expected, false);
         push(json!({"type":"message_from_a"}));
         assert_eq!(replayed(0, Some("a")), ["message_from_a"]);
         push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
@@ -2010,7 +2013,12 @@ mod tests {
         push(json!({"type":"message_from_b"}));
         assert_eq!(replayed(0, Some("b")), ["response", "message_from_b"]);
         assert_eq!(replayed(3, Some("b")), ["message_from_b"]);
-        assert_eq!(replayed(99, Some("b")), ["response", "message_from_b"]);
+        for after in [1, 99] {
+            assert_eq!(
+                replay(after, Some("b"), true),
+                ["response", "message_from_b"]
+            );
+        }
         assert_eq!(replayed(0, None).len(), 4);
         // Two switches in a row, before omp reports the ID of the first.
         push(json!({"type":"response","command":"new_session","success":true,"data":{}}));
