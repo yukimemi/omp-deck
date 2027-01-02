@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use omp_deck::bind::{choose_bind, tailscale_ip_output};
 use omp_deck::config::Config;
 use omp_deck::omp::{Omp, RealOmp};
+use omp_deck::registry::LocalRegistry;
 use omp_deck::relay::Relay;
 use omp_deck::repos;
 use omp_deck::server::Launcher;
@@ -226,14 +227,13 @@ async fn list(omp: &RealOmp, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn start_relay(
-    omp: Arc<RealOmp>,
-    address: SocketAddr,
-) -> Result<tokio::task::JoinHandle<()>, String> {
+async fn start_relay(address: SocketAddr) -> Result<tokio::task::JoinHandle<()>, String> {
+    let hosts = LocalRegistry::default_dir().ok_or("cannot find the home directory")?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .map_err(|e| format!("cannot bind the relay to {address}: {e}"))?;
-    let relay = Relay::new(omp).map_err(|e| format!("cannot start the relay: {e}"))?;
+    let relay = Relay::new(Arc::new(LocalRegistry::new(hosts)))
+        .map_err(|e| format!("cannot start the relay: {e}"))?;
     Ok(tokio::spawn(async move {
         if let Err(e) = relay.serve(listener).await {
             eprintln!("omp-deck: relay stopped: {e}");
@@ -280,7 +280,7 @@ async fn serve(
         .map_err(|e| format!("cannot bind {}: {e}", chosen.addr))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let relay = match config.relay.bind {
-        Some(address) => Some(start_relay(omp.clone(), address).await?),
+        Some(address) => Some(start_relay(address).await?),
         None => None,
     };
     println!("http://{local}/");

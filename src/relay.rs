@@ -11,7 +11,7 @@
 //! needs the room key, which the relay asks the local `omp` for. A room whose
 //! key or frames it cannot read is relayed untouched, as the public relay does.
 
-use crate::omp::{Access, Omp};
+use crate::registry::Registry;
 use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use axum::Router;
 use axum::body::Bytes;
@@ -22,18 +22,18 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
 
 const WEB_CLIENT: &str = "https://my.omp.sh";
@@ -59,8 +59,14 @@ const TAIL_MIN_ENTRIES: usize = 10;
 const CLIP_ENTRY: usize = 8 * 1024;
 const CLIP_TEXT: usize = 3 * 1024;
 
-const LEARN_EVERY: Duration = Duration::from_millis(1500);
-const LEARN_ATTEMPTS: u32 = 20;
+const LEARN_EVERY: Duration = Duration::from_millis(250);
+const LEARN_ATTEMPTS: u32 = 40;
+const LEARN_PARALLEL: usize = 8;
+/// How long a browser waits for its room's key. Its page gives up after 30 s.
+const KEY_WAIT: Duration = Duration::from_secs(15);
+
+/// Published rooms by their name in the registry: room id and key.
+type KnownRooms = HashMap<String, (String, Vec<u8>)>;
 
 struct RoomKey(RandomizedNonceKey);
 
@@ -306,9 +312,10 @@ async fn run_socket(
 }
 
 enum KeyState {
-    Unknown,
+    /// Not found in this many lookups so far.
+    Unknown(u32),
     Known(RoomKey),
-    /// The key did not open a frame, or the frame made no sense.
+    /// Never found, or it did not open a frame, or the frame made no sense.
     Unusable,
 }
 
@@ -400,9 +407,23 @@ struct RoomState {
 struct Room {
     host: Outbox,
     state: Mutex<RoomState>,
+    /// Turns true once the key is no longer [`KeyState::Unknown`], or never will be.
+    settled: watch::Sender<bool>,
 }
 
 impl Room {
+    /// The new guest's id, or `None` when the host has just left.
+    fn admit(&self, guest: Guest) -> Option<u32> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        state.last_peer += 1;
+        let peer = state.last_peer;
+        state.guests.insert(peer, guest);
+        Some(peer)
+    }
+
     fn host_frame(&self, frame: Bytes) {
         let Some(peer) = frame.first_chunk::<PEER_LEN>() else {
             return;
@@ -443,7 +464,7 @@ impl Room {
 }
 
 pub struct Relay {
-    omp: Arc<dyn Omp>,
+    registry: Arc<dyn Registry>,
     rooms: Mutex<HashMap<String, Arc<Room>>>,
     opened: Notify,
     http: reqwest::Client,
@@ -463,13 +484,13 @@ struct RoomQuery {
 }
 
 impl Relay {
-    pub fn new(omp: Arc<dyn Omp>) -> Result<Arc<Self>, reqwest::Error> {
-        Self::with_web(omp, WEB_CLIENT.to_string())
+    pub fn new(registry: Arc<dyn Registry>) -> Result<Arc<Self>, reqwest::Error> {
+        Self::with_web(registry, WEB_CLIENT.to_string())
     }
 
-    fn with_web(omp: Arc<dyn Omp>, web: String) -> Result<Arc<Self>, reqwest::Error> {
+    fn with_web(registry: Arc<dyn Registry>, web: String) -> Result<Arc<Self>, reqwest::Error> {
         Ok(Arc::new(Self {
-            omp,
+            registry,
             rooms: Mutex::default(),
             opened: Notify::new(),
             http: reqwest::Client::builder().timeout(WEB_TIMEOUT).build()?,
@@ -498,9 +519,10 @@ impl Relay {
             state: Mutex::new(RoomState {
                 guests: HashMap::new(),
                 last_peer: 0,
-                key: KeyState::Unknown,
+                key: KeyState::Unknown(0),
                 closed: false,
             }),
+            settled: watch::Sender::new(false),
         });
         let added = match self.rooms.lock().unwrap().entry(id.clone()) {
             Entry::Occupied(_) => false,
@@ -519,6 +541,7 @@ impl Relay {
         self.rooms.lock().unwrap().remove(&id);
         let mut state = room.state.lock().unwrap();
         state.closed = true;
+        room.settled.send_replace(true);
         for (_, mut guest) in state.guests.drain() {
             guest.release();
             guest.outbox.control(json!({"t": "room-closed"}));
@@ -527,27 +550,25 @@ impl Relay {
     }
 
     async fn guest(&self, id: &str, browser: bool, mut socket: WebSocket) {
+        let room = self.rooms.lock().unwrap().get(id).cloned();
+        let Some(room) = room else {
+            let _ = socket.send(close_message(4004, "no such room")).await;
+            return;
+        };
+        if browser {
+            // The host sends the snapshot as soon as it hears of the guest.
+            let mut settled = room.settled.subscribe();
+            let _ = timeout(KEY_WAIT, settled.wait_for(|settled| *settled)).await;
+        }
         let (outbox, rx) = Outbox::new();
         let link = outbox.link.clone();
-        let room = self.rooms.lock().unwrap().get(id).cloned();
-        let joined = room.and_then(|room| {
-            let mut state = room.state.lock().unwrap();
-            if state.closed {
-                return None;
-            }
-            state.last_peer += 1;
-            let peer = state.last_peer;
-            let guest = Guest {
-                outbox,
-                browser,
-                joining: None,
-            };
-            state.guests.insert(peer, guest);
-            drop(state);
-            Some((room, peer))
+        let peer = room.admit(Guest {
+            outbox,
+            browser,
+            joining: None,
         });
-        let Some((room, peer)) = joined else {
-            let _ = socket.send(close_message(4004, "no such room")).await;
+        let Some(peer) = peer else {
+            let _ = socket.send(close_message(4001, "room closed")).await;
             return;
         };
         room.host.control(json!({"t": "peer-joined", "peer": peer}));
@@ -557,13 +578,13 @@ impl Relay {
         }
     }
 
-    /// Ask `omp` for the key of each room that opens. A host lists itself
-    /// shortly after it connects, so the first answers may come too early.
+    /// Find the key of each room that opens. A host publishes a room shortly
+    /// after it connects, so the first lookups may come too early.
     async fn learn_keys(&self) {
-        let mut known = HashMap::new();
+        let mut known = KnownRooms::new();
         loop {
             self.opened.notified().await;
-            for _ in 0..LEARN_ATTEMPTS {
+            loop {
                 sleep(LEARN_EVERY).await;
                 if self.learn_once(&mut known).await {
                     break;
@@ -572,40 +593,59 @@ impl Relay {
         }
     }
 
-    /// `known` maps a listed host's room, by instance and generation, to its
-    /// id and key. Returns whether no open room is left without a key.
-    async fn learn_once(&self, known: &mut HashMap<(String, u64), (String, Vec<u8>)>) -> bool {
-        let Ok(hosts) = self.omp.list().await else {
-            return false;
-        };
-        known.retain(|(instance, generation), _| {
-            hosts
-                .iter()
-                .any(|h| h.instance_id == *instance && h.generation == *generation)
-        });
-        for host in hosts.into_iter().filter(|h| h.relay_connected) {
-            let Entry::Vacant(slot) = known.entry((host.instance_id, host.generation)) else {
+    /// Look up the published rooms not in `known` yet, until every open room
+    /// is settled. Returns whether it is.
+    async fn learn_once(&self, known: &mut KnownRooms) -> bool {
+        let mut names: HashSet<_> = self.registry.rooms().await.into_iter().collect();
+        known.retain(|name, _| names.remove(name));
+        if self.settle(known, false) {
+            return true;
+        }
+        let mut links = pin!(
+            stream::iter(names)
+                .map(|name| async {
+                    let link = self.registry.view_link(&name).await;
+                    (name, link.as_deref().and_then(parse_room_link))
+                })
+                .buffer_unordered(LEARN_PARALLEL)
+        );
+        while let Some((name, room)) = links.next().await {
+            let Some(room) = room else { continue };
+            known.insert(name, room);
+            if self.settle(known, false) {
+                return true;
+            }
+        }
+        self.settle(known, true)
+    }
+
+    /// Hand out the keys found so far. `missed` counts a finished lookup
+    /// against the rooms it did not find. Returns whether all are settled.
+    fn settle(&self, known: &KnownRooms, missed: bool) -> bool {
+        let mut all = true;
+        for (id, room) in self.rooms.lock().unwrap().iter() {
+            let mut state = room.state.lock().unwrap();
+            let KeyState::Unknown(misses) = state.key else {
                 continue;
             };
-            let link = self.omp.link(&slot.key().0, Access::View).await;
-            if let Some(room) = link.ok().as_deref().and_then(parse_room_link) {
-                slot.insert(room);
-            }
-        }
-        let rooms = self.rooms.lock().unwrap();
-        let mut complete = true;
-        for (id, room) in rooms.iter() {
-            let mut state = room.state.lock().unwrap();
-            if !matches!(state.key, KeyState::Unknown) {
-                continue;
-            }
             let key = known.values().find(|(known_id, _)| known_id == id);
-            match key.and_then(|(_, key)| RandomizedNonceKey::new(&AES_256_GCM, key).ok()) {
-                Some(key) => state.key = KeyState::Known(RoomKey(key)),
-                None => complete = false,
+            state.key =
+                match key.and_then(|(_, key)| RandomizedNonceKey::new(&AES_256_GCM, key).ok()) {
+                    Some(key) => KeyState::Known(RoomKey(key)),
+                    None if missed && misses + 1 >= LEARN_ATTEMPTS => {
+                        eprintln!("omp-deck: relay: no key for a room; relaying it as is");
+                        KeyState::Unusable
+                    }
+                    None => {
+                        all = false;
+                        KeyState::Unknown(misses + u32::from(missed))
+                    }
+                };
+            if !matches!(state.key, KeyState::Unknown(_)) {
+                room.settled.send_replace(true);
             }
         }
-        complete
+        all
     }
 
     /// One file of the public web client, in whatever encoding the browser takes.
@@ -684,10 +724,7 @@ async fn web_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Host, parse_hosts};
-    use crate::omp::OmpError;
     use async_trait::async_trait;
-    use std::path::Path as FsPath;
     use tokio::net::TcpStream;
     use tokio_tungstenite::tungstenite::Message as Frame;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -698,41 +735,21 @@ mod tests {
 
     type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-    /// Lists one connected host whose link carries `key` for [`ROOM`].
-    struct FakeOmp {
-        key: [u8; 32],
+    /// Publishes one room whose link carries `key` for [`ROOM`], or without
+    /// one is for some other room.
+    struct FakeRegistry {
+        key: Option<[u8; 32]>,
     }
 
     #[async_trait]
-    impl Omp for FakeOmp {
-        async fn models(&self, _refresh: bool) -> Result<Vec<String>, OmpError> {
-            unreachable!()
+    impl Registry for FakeRegistry {
+        async fn rooms(&self) -> Vec<String> {
+            vec!["host.json".into()]
         }
-        async fn list(&self) -> Result<Vec<Host>, OmpError> {
-            let json = r#"{"hosts":[{"instanceId":"i","generation":1,"relayConnected":true}]}"#;
-            Ok(parse_hosts(json).unwrap())
-        }
-        async fn link(&self, _instance_id: &str, access: Access) -> Result<String, OmpError> {
-            assert_eq!(access, Access::View);
-            let key = BASE64_URL_SAFE_NO_PAD.encode(self.key);
-            Ok(format!("https://deck.test/#deck.test/r/{ROOM}.{key}"))
-        }
-        async fn start(&self, _cwd: &FsPath, _model: Option<&str>) -> Result<(), OmpError> {
-            unreachable!()
-        }
-        async fn stop(&self, _pid: u32) -> Result<(), OmpError> {
-            unreachable!()
-        }
-        async fn resume(&self, _cwd: &FsPath, _session_id: &str) -> Result<(), OmpError> {
-            unreachable!()
-        }
-        fn spawn_direct(
-            &self,
-            _cwd: &FsPath,
-            _model: Option<&str>,
-            _resume: Option<&str>,
-        ) -> Result<tokio::process::Child, OmpError> {
-            unreachable!()
+        async fn view_link(&self, _name: &str) -> Option<String> {
+            let room = self.key.map_or("another-room", |_| ROOM);
+            let key = BASE64_URL_SAFE_NO_PAD.encode(self.key.unwrap_or(KEY));
+            Some(format!("https://deck.test/#deck.test/r/{room}.{key}"))
         }
     }
 
@@ -743,13 +760,13 @@ mod tests {
 
     impl Setup {
         async fn new(key: [u8; 32]) -> Self {
-            Self::with_web(key, "http://127.0.0.1:1").await
+            Self::with_web(Some(key), "http://127.0.0.1:1").await
         }
 
-        async fn with_web(key: [u8; 32], web: &str) -> Self {
+        async fn with_web(key: Option<[u8; 32]>, web: &str) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
-            let relay = Relay::with_web(Arc::new(FakeOmp { key }), web.into()).unwrap();
+            let relay = Relay::with_web(Arc::new(FakeRegistry { key }), web.into()).unwrap();
             tokio::spawn(relay.clone().serve(listener));
             Self { relay, address }
         }
@@ -764,7 +781,7 @@ mod tests {
             connect_async(request).await.unwrap().0
         }
 
-        /// A host whose room key the relay has already looked up.
+        /// A host for whose room key the relay has already looked.
         async fn host(&self) -> Client {
             let host = self.connect("host", false).await;
             while !self.relay.learn_once(&mut HashMap::new()).await
@@ -853,6 +870,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_browser_ahead_of_the_room_key_waits_for_it() {
+        let setup = Setup::new(KEY).await;
+        let mut host = setup.connect("host", false).await;
+        let mut guest = setup.connect("guest", true).await;
+        // Arrives only once the relay has looked the key up by itself.
+        next_control(&mut host).await;
+        send_snapshot(&mut host, 1).await;
+        assert_eq!(next_json(&mut guest).await["t"], "welcome");
+        assert_eq!(next_json(&mut guest).await["final"], true);
+
+        // One whose host leaves meanwhile is told to come back.
+        let setup = Setup::with_web(None, "http://127.0.0.1:1").await;
+        let host = setup.connect("host", false).await;
+        let mut guest = setup.connect("guest", true).await;
+        drop(host);
+        let Frame::Close(Some(close)) = next(&mut guest).await else {
+            panic!("expected a close frame");
+        };
+        assert_eq!(u16::from(close.code), 4001);
+    }
+
+    #[tokio::test]
     async fn a_terminal_guest_gets_the_whole_snapshot() {
         let setup = Setup::new(KEY).await;
         let mut host = setup.host().await;
@@ -878,6 +917,15 @@ mod tests {
         for chunk in 0..10 {
             assert_eq!(next_json(&mut guest).await["entries"][0]["id"], chunk * 50);
         }
+
+        // No key at all: the relay stops looking, and nobody waits for it.
+        let setup = Setup::with_web(None, "http://127.0.0.1:1").await;
+        let mut host = setup.host().await;
+        let mut guest = setup.connect("guest", true).await;
+        next_control(&mut host).await;
+        send_snapshot(&mut host, 1).await;
+        assert_eq!(next_json(&mut guest).await["t"], "welcome");
+        assert_eq!(next_json(&mut guest).await["entries"][0]["id"], 0);
 
         // The right key, but a snapshot whose last chunk has another shape.
         let setup = Setup::new(KEY).await;
@@ -940,7 +988,7 @@ mod tests {
             .route("/", get(moved));
         tokio::spawn(async move { axum::serve(upstream, router).await });
 
-        let setup = Setup::with_web(KEY, &web).await;
+        let setup = Setup::with_web(Some(KEY), &web).await;
         let http = reqwest::Client::new();
         let fetch = async |setup: &Setup, path: &str| {
             let request = http.get(format!("http://{}{path}", setup.address));
