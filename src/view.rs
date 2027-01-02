@@ -113,6 +113,9 @@ fn render_card(host: &Host, now_ms: i64) -> String {
     let status = Status::of(host);
     let id = encode_segment(&host.instance_id);
     let mut meta = Vec::new();
+    if !host.cwd.is_empty() {
+        meta.push(repo_label(&host.cwd));
+    }
     if let Some(model) = host.model_label() {
         meta.push(escape_html(&model));
     }
@@ -181,6 +184,14 @@ fn short_path(path: &str) -> String {
     }
 }
 
+/// The repository a card runs in, set apart from the rest of the meta line.
+fn repo_label(path: &str) -> String {
+    format!(
+        "<span class=\"repo\">{}</span>",
+        escape_html(&short_path(path))
+    )
+}
+
 /// A Direct child. Same layout as a Collab card, so the two read as one list:
 /// `chat` opens the page, `collab` hands the omp session to a Collab process.
 fn render_direct_card(session: &SessionInfo) -> String {
@@ -200,9 +211,10 @@ fn render_direct_card(session: &SessionInfo) -> String {
     } else {
         title.to_string()
     };
-    let mut meta = vec![escape_html(
-        session.model.as_deref().unwrap_or("omp default"),
-    )];
+    let mut meta = vec![
+        repo_label(&session.path),
+        escape_html(session.model.as_deref().unwrap_or("omp default")),
+    ];
     meta.push("direct".to_string());
     if let Some(error) = &session.error {
         meta.push(escape_html(error));
@@ -503,14 +515,14 @@ mod tests {
     }
 
     #[test]
-    fn card_shows_cwd_as_a_title_tooltip_not_a_visible_line() {
+    fn card_shows_the_repo_and_keeps_the_full_cwd_as_a_tooltip() {
         let html = render_page(&parse_hosts(FIXTURE).unwrap(), &[], NOW);
         assert!(
             html.contains(
                 "<h2 title=\"C:\\Users\\yukimemi\\src\\github.com\\yukimemi\\omp-deck\">"
             )
         );
-        assert!(!html.contains("class=\"cwd\""));
+        assert!(html.contains("<p class=\"meta\"><span class=\"repo\">yukimemi/omp-deck</span>"));
     }
 
     // The match logic runs in the browser and there is no JS test runner, so

@@ -7,6 +7,7 @@ A small CLI that serves a web dashboard for
 so you can use omp from your phone directly or through its collab relay.
 
 One card per session: name (hover/long-press for the full working directory),
+the repository (last two components of that directory),
 model, a busy / input-required / idle badge, participants and how long ago it
 started, with **view** and **control** links that open the `my.omp.sh` room.
 Sessions the deck runs itself (Direct) sit in the same grid with **chat**
