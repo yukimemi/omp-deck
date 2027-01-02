@@ -320,7 +320,8 @@ enum KeyState {
 struct Guest {
     outbox: Outbox,
     browser: bool,
-    /// Snapshot chunks since the last `welcome`, held until the final one.
+    /// Snapshot chunks since the last `welcome`, held until the final one or
+    /// until any other frame for this guest.
     joining: Option<Vec<Bytes>>,
 }
 
@@ -337,30 +338,37 @@ impl Guest {
             self.outbox.frame(frame);
             return false;
         };
-        match (&*head.t, &mut self.joining) {
-            ("welcome", joining) => {
-                // Goes out at once: the page shows it is joining, and takes
-                // the single final chunk below as the complete snapshot.
-                *joining = Some(Vec::new());
-                self.outbox.frame(frame);
-            }
-            ("snapshot-chunk", Some(chunks)) => {
-                chunks.push(frame);
-                if !head.last {
-                    return true;
+        if let ("snapshot-chunk", Some(chunks)) = (&*head.t, &mut self.joining) {
+            chunks.push(frame);
+            let held = chunks.iter().map(Bytes::len).sum::<usize>();
+            if !head.last {
+                // No final chunk in sight: stop holding, as the outbox would.
+                if held > MAX_QUEUED {
+                    self.release();
                 }
-                if chunks.iter().map(Bytes::len).sum::<usize>() > TAIL_BYTES {
-                    let tail = snapshot_tail(key, chunks).and_then(|text| key.seal(peer, text));
-                    let Some(tail) = tail else {
-                        self.release();
-                        return false;
-                    };
-                    chunks.clear();
-                    chunks.push(tail);
-                }
-                self.release();
+                return true;
             }
-            _ => self.outbox.frame(frame),
+            if held > TAIL_BYTES {
+                let tail = snapshot_tail(key, chunks).and_then(|text| key.seal(peer, text));
+                let Some(tail) = tail else {
+                    self.release();
+                    return false;
+                };
+                chunks.clear();
+                chunks.push(tail);
+            }
+            self.release();
+            return true;
+        }
+        // Any other frame ends a snapshot that never said it was final: what
+        // was held goes out unchanged, ahead of it.
+        self.release();
+        let welcome = head.t == "welcome";
+        self.outbox.frame(frame);
+        if welcome {
+            // The page shows it is joining, and takes the single final chunk
+            // cut from what follows as the complete snapshot.
+            self.joining = Some(Vec::new());
         }
         true
     }
@@ -873,6 +881,29 @@ mod tests {
             json!({"t": "snapshot-chunk", "entries": [big]}),
             json!({"t": "snapshot-chunk", "packed": "?", "final": true}),
             json!({"t": "state"}),
+        ];
+        for frame in &frames {
+            send(&mut host, 1, frame).await;
+        }
+        for frame in &frames {
+            assert_eq!(&next_json(&mut guest).await, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_without_a_final_chunk_is_not_held_back() {
+        let setup = Setup::new(KEY).await;
+        let mut host = setup.host().await;
+        let mut guest = setup.connect("guest", true).await;
+        next_control(&mut host).await;
+        let frames = [
+            json!({"t": "welcome"}),
+            json!({"t": "snapshot-chunk", "entries": [entry(0, "a")]}),
+            json!({"t": "ui-request"}),
+            json!({"t": "welcome"}),
+            json!({"t": "snapshot-chunk", "entries": [entry(1, "b")]}),
+            json!({"t": "welcome"}),
+            json!({"t": "snapshot-chunk", "entries": [entry(2, "c")], "final": true}),
         ];
         for frame in &frames {
             send(&mut host, 1, frame).await;
