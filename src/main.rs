@@ -2,6 +2,8 @@ use clap::{Parser, Subcommand};
 use omp_deck::bind::{choose_bind, tailscale_ip_output};
 use omp_deck::config::Config;
 use omp_deck::omp::{Omp, RealOmp};
+use omp_deck::registry::LocalRegistry;
+use omp_deck::relay::Relay;
 use omp_deck::repos;
 use omp_deck::server::Launcher;
 use omp_deck::update::{self, RealUpdater};
@@ -108,7 +110,7 @@ struct Cli {
     /// Path to the omp executable (default: look it up on PATH)
     #[arg(long, global = true, env = "OMP_DECK_OMP")]
     omp: Option<PathBuf>,
-    /// Config file with [repos] roots and [models] list (default: <config dir>/omp-deck/config.toml)
+    /// Config file with [repos] roots, [models] list and [relay] bind (default: <config dir>/omp-deck/config.toml)
     #[arg(long, global = true, env = "OMP_DECK_CONFIG")]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -225,6 +227,20 @@ async fn list(omp: &RealOmp, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+async fn start_relay(address: SocketAddr) -> Result<tokio::task::JoinHandle<()>, String> {
+    let hosts = LocalRegistry::default_dir().ok_or("cannot find the home directory")?;
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(|e| format!("cannot bind the relay to {address}: {e}"))?;
+    let relay = Relay::new(Arc::new(LocalRegistry::new(hosts)))
+        .map_err(|e| format!("cannot start the relay: {e}"))?;
+    Ok(tokio::spawn(async move {
+        if let Err(e) = relay.serve(listener).await {
+            eprintln!("omp-deck: relay stopped: {e}");
+        }
+    }))
+}
+
 async fn serve(
     omp: Arc<RealOmp>,
     omp_path: Option<PathBuf>,
@@ -263,6 +279,10 @@ async fn serve(
         .await
         .map_err(|e| format!("cannot bind {}: {e}", chosen.addr))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
+    let relay = match config.relay.bind {
+        Some(address) => Some(start_relay(address).await?),
+        None => None,
+    };
     println!("http://{local}/");
     let registration = match register_listener(local) {
         Ok(file) => Some(file),
@@ -301,6 +321,11 @@ async fn serve(
         }
     }
     drop(registration);
+    if let Some(relay) = relay {
+        // Frees the port for the successor; the sockets go with this process.
+        relay.abort();
+        let _ = relay.await;
+    }
     update::spawn_successor(
         &exe,
         local,

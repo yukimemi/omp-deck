@@ -1,5 +1,5 @@
-//! Optional config file: which directories to scan for checkouts and which
-//! models the "new session" picker offers.
+//! Optional config file: which directories to scan for checkouts, which
+//! models the "new session" picker offers, and whether to run a collab relay.
 //!
 //! The file is a Tera template (via `teravars`, so `system.*` and `[vars]` are
 //! available), rendered *before* TOML is parsed: write paths that contain
@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -14,6 +15,14 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     pub repos: Repos,
     pub models: Models,
+    pub relay: Relay,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Relay {
+    /// Address of the built-in collab relay. Absent: it does not run.
+    pub bind: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -77,7 +86,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = write(
             &dir,
-            "[repos]\nroots = ['/a/b', '/c']\n[models]\nlist = [\"opus\", \"gpt-5.2\"]\n",
+            "[repos]\nroots = ['/a/b', '/c']\n[models]\nlist = [\"opus\", \"gpt-5.2\"]\n\
+             [relay]\nbind = \"127.0.0.1:7466\"\n",
         );
         let cfg = Config::load(&path).unwrap();
         assert_eq!(
@@ -85,6 +95,7 @@ mod tests {
             [PathBuf::from("/a/b"), PathBuf::from("/c")]
         );
         assert_eq!(cfg.models.list, ["opus", "gpt-5.2"]);
+        assert_eq!(cfg.relay.bind, Some("127.0.0.1:7466".parse().unwrap()));
     }
 
     #[test]

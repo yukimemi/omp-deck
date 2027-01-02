@@ -141,10 +141,48 @@ process restarts either way (omp cannot attach a relay to a running RPC child),
 so the button is disabled while the session is busy and enabled again once it
 is idle.
 
-Both lists come from an optional config file, `<config dir>/omp-deck/config.toml`
-(`%APPDATA%\omp-deck\config.toml` on Windows, `~/.config/omp-deck/config.toml`
-on Linux), or `--config <path>` / `OMP_DECK_CONFIG`. A missing default file is
-fine; a `--config` path that does not exist is an error.
+## Faster collab on a phone
+
+Opening a collab session sends the phone its whole transcript before anything
+can be typed, every time it connects. `omp-deck serve` can run its own relay,
+which sends a browser only the recent part. Turn it on in the config file:
+
+```toml
+[relay]
+bind = "127.0.0.1:7466"
+```
+
+The web client needs HTTPS, so let Tailscale provide it, and point `omp` there:
+
+```sh
+tailscale serve --bg --https=7466 http://127.0.0.1:7466
+omp config set collab.relayUrl wss://<machine>.<tailnet>.ts.net:7466
+```
+
+Sessions use it from their next start. The dashboard's links follow by
+themselves.
+
+- A browser gets up to 200 of the newest entries, about 400 KB. Older ones
+  cannot be scrolled to, and long tool output, tool details and images in
+  them are shortened or left out. What arrives after joining is complete, and
+  the session on the PC is not changed.
+- `omp join` from a terminal still gets everything.
+- Only devices on the tailnet can open these links, and only while omp-deck
+  runs. Sessions keep working without it and reconnect when it is back. To
+  share one with somebody else, run `/collab stop` and then
+  `/collab wss://my.omp.sh` in it.
+- The relay asks the local `omp` for the room keys, so unlike the public one it
+  can read the sessions it relays. Keys and transcripts stay in memory. If
+  a future `omp` changes the format, it relays everything unshortened.
+- The page itself is fetched from `my.omp.sh`.
+
+## Config file
+
+The repository and model lists and the relay are set in an optional file,
+`<config dir>/omp-deck/config.toml` (`%APPDATA%\omp-deck\config.toml` on
+Windows, `~/.config/omp-deck/config.toml` on Linux), or `--config <path>` /
+`OMP_DECK_CONFIG`. A missing default file is fine; a `--config` path that does
+not exist is an error.
 
 ```toml
 [repos]

@@ -9,6 +9,8 @@ pub mod direct;
 pub mod model;
 pub mod notify;
 pub mod omp;
+pub mod registry;
+pub mod relay;
 pub mod remote;
 pub mod repos;
 pub mod server;

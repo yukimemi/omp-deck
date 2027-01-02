@@ -14,21 +14,24 @@ tempfile = "3.27.0"
 anyhow = "1.0.105"
 async-trait = "0.1.95"
 kaishin = "0.7.6"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 reqwest = { version = "0.13.6", default-features = false, features = ["json", "rustls"] }
-tokio = { version = "1.55.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 which = "8.0.7"
 teravars = { version = "0.14.0", features = ["merge"] }
 toml = "1.2.3"
 dirs = "6"
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 
 [dev-dependencies]
 parking_lot = "0.13.0"
+tokio-tungstenite = "0.29"
 tower = { version = "0.5.3", features = ["util"] }
