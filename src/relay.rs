@@ -59,6 +59,12 @@ const TAIL_MIN_ENTRIES: usize = 10;
 const CLIP_ENTRY: usize = 8 * 1024;
 const CLIP_TEXT: usize = 3 * 1024;
 
+/// The page gives up when no chunk arrives for 30 s, and a busy machine can
+/// take longer to hand over a large snapshot. While its chunks are held, an
+/// empty one goes out this often.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+const NO_ENTRIES: &[u8] = br#"{"t":"snapshot-chunk","entries":[],"final":false}"#;
+
 const LEARN_EVERY: Duration = Duration::from_millis(250);
 const LEARN_ATTEMPTS: u32 = 40;
 const LEARN_PARALLEL: usize = 8;
@@ -325,6 +331,8 @@ struct Guest {
     /// Snapshot chunks since the last `welcome` and the broadcasts among them,
     /// held until the final chunk or any other frame for this guest.
     joining: Option<Vec<Bytes>>,
+    /// When the page last got its `welcome` or a chunk.
+    progress: Instant,
 }
 
 fn is_broadcast(frame: &Bytes) -> bool {
@@ -347,6 +355,12 @@ impl Guest {
         if head.t == "snapshot-chunk" && self.joining.is_some() {
             self.hold(frame);
             let Some(held) = self.joining.as_mut().filter(|_| head.last) else {
+                if self.progress.elapsed() >= PROGRESS_EVERY
+                    && let Some(chunk) = key.seal(peer, NO_ENTRIES.to_vec())
+                {
+                    self.outbox.frame(chunk);
+                    self.progress = Instant::now();
+                }
                 return true;
             };
             let (live, chunks): (Vec<_>, Vec<_>) = held.iter().cloned().partition(is_broadcast);
@@ -372,6 +386,7 @@ impl Guest {
             // The page shows it is joining, and takes the single final chunk
             // cut from what follows as the complete snapshot.
             self.joining = Some(Vec::new());
+            self.progress = Instant::now();
         }
         true
     }
@@ -579,6 +594,7 @@ impl Relay {
             outbox,
             browser,
             joining: None,
+            progress: Instant::now(),
         });
         let Some(peer) = peer else {
             let _ = socket.send(close_message(4001, "room closed")).await;
@@ -1066,6 +1082,38 @@ mod tests {
         send(&mut host, 0, &live).await;
         assert_eq!(next_json(&mut guest).await, welcome);
         assert_eq!(next_json(&mut guest).await, live);
+    }
+
+    #[tokio::test]
+    async fn a_page_hears_of_a_snapshot_that_takes_long() {
+        let (outbox, mut sent) = Outbox::new();
+        let mut guest = Guest {
+            outbox,
+            browser: true,
+            joining: None,
+            progress: Instant::now(),
+        };
+        let key = room_key();
+        let mut deliver = |frame: Value, waited: Duration| {
+            guest.progress -= waited;
+            let frame = key.seal(1, frame.to_string().into_bytes()).unwrap();
+            assert!(guest.deliver(1, &key, frame));
+            let mut texts = Vec::new();
+            while let Ok(Message::Binary(frame)) = sent.try_recv() {
+                let text = key.open(&frame[PEER_LEN..]).unwrap();
+                texts.push(serde_json::from_slice::<Value>(&text).unwrap());
+            }
+            texts
+        };
+        let chunk =
+            |last| json!({"t": "snapshot-chunk", "entries": [entry(0, "a")], "final": last});
+        let empty: Value = serde_json::from_slice(NO_ENTRIES).unwrap();
+
+        assert_eq!(deliver(json!({"t": "welcome"}), Duration::ZERO).len(), 1);
+        assert!(deliver(chunk(false), Duration::ZERO).is_empty());
+        assert_eq!(deliver(chunk(false), PROGRESS_EVERY), [empty]);
+        assert!(deliver(chunk(false), Duration::ZERO).is_empty());
+        assert_eq!(deliver(chunk(true), PROGRESS_EVERY).len(), 4);
     }
 
     #[tokio::test]
