@@ -59,6 +59,10 @@ const TAIL_MIN_ENTRIES: usize = 10;
 const CLIP_ENTRY: usize = 8 * 1024;
 const CLIP_TEXT: usize = 3 * 1024;
 
+/// A broadcast this long after a `welcome` no longer waits for the final
+/// chunk of a snapshot that may never come.
+const HOLD_LIMIT: Duration = Duration::from_secs(10);
+
 const LEARN_EVERY: Duration = Duration::from_millis(250);
 const LEARN_ATTEMPTS: u32 = 40;
 const LEARN_PARALLEL: usize = 8;
@@ -325,6 +329,8 @@ struct Guest {
     /// Snapshot chunks since the last `welcome` and the broadcasts among them,
     /// held until the final chunk or any other frame for this guest.
     joining: Option<Vec<Bytes>>,
+    /// When the last `welcome` arrived.
+    welcomed: Instant,
 }
 
 fn is_broadcast(frame: &Bytes) -> bool {
@@ -345,7 +351,7 @@ impl Guest {
             return false;
         };
         if head.t == "snapshot-chunk" && self.joining.is_some() {
-            self.pass(frame);
+            self.hold(frame);
             let Some(held) = self.joining.as_mut().filter(|_| head.last) else {
                 return true;
             };
@@ -372,21 +378,38 @@ impl Guest {
             // The page shows it is joining, and takes the single final chunk
             // cut from what follows as the complete snapshot.
             self.joining = Some(Vec::new());
+            self.welcomed = Instant::now();
         }
         true
     }
 
-    /// Send a frame, or hold it behind the snapshot chunks already held.
+    /// Send a broadcast, or hold it behind the snapshot chunks already held.
+    /// With none held, sending it keeps the host's order just as well.
     fn pass(&mut self, frame: Bytes) {
+        if self.joining.as_ref().is_some_and(|held| !held.is_empty()) {
+            if self.welcomed.elapsed() >= HOLD_LIMIT {
+                self.release();
+            }
+            self.hold(frame);
+        } else {
+            self.outbox.frame(frame);
+        }
+    }
+
+    /// Hold a frame while joining, unless the outbox could not then take what
+    /// is held: that goes out now instead, as it would without holding.
+    fn hold(&mut self, frame: Bytes) {
         let Some(held) = &mut self.joining else {
             self.outbox.frame(frame);
             return;
         };
-        held.push(frame);
-        // No final chunk in sight: stop holding, as the outbox would.
-        if held.iter().map(Bytes::len).sum::<usize>() > MAX_QUEUED {
+        let queued = self.outbox.link.queued.load(Ordering::Relaxed);
+        if queued + held.iter().map(Bytes::len).sum::<usize>() + frame.len() > MAX_QUEUED {
             self.release();
+            self.outbox.frame(frame);
+            return;
         }
+        held.push(frame);
     }
 
     /// Send whatever was held back, in order.
@@ -566,6 +589,7 @@ impl Relay {
             outbox,
             browser,
             joining: None,
+            welcomed: Instant::now(),
         });
         let Some(peer) = peer else {
             let _ = socket.send(close_message(4001, "room closed")).await;
@@ -597,7 +621,10 @@ impl Relay {
     /// is settled. Returns whether it is.
     async fn learn_once(&self, known: &mut KnownRooms) -> bool {
         let mut names: HashSet<_> = self.registry.rooms().await.into_iter().collect();
-        known.retain(|name, _| names.remove(name));
+        // A name whose room is not open here is looked up again: its host may
+        // have opened another room since.
+        let open: HashSet<_> = self.rooms.lock().unwrap().keys().cloned().collect();
+        known.retain(|name, (id, _)| open.contains(id) && names.remove(name));
         if self.settle(known, false) {
             return true;
         }
@@ -1039,6 +1066,32 @@ mod tests {
         for frame in &frames {
             assert_eq!(&next_json(&mut guest).await, frame);
         }
+    }
+
+    #[tokio::test]
+    async fn broadcasts_after_a_welcome_without_chunks_are_not_held() {
+        let setup = Setup::new(KEY).await;
+        let mut host = setup.host().await;
+        let mut guest = setup.connect("guest", true).await;
+        next_control(&mut host).await;
+        let welcome = json!({"t": "welcome"});
+        let live = json!({"t": "entry", "entry": entry(0, "live")});
+        send(&mut host, 1, &welcome).await;
+        send(&mut host, 0, &live).await;
+        assert_eq!(next_json(&mut guest).await, welcome);
+        assert_eq!(next_json(&mut guest).await, live);
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_room_closed_is_looked_up_again() {
+        let setup = Setup::new(KEY).await;
+        let mut known = KnownRooms::from([("host.json".into(), ("old-room".into(), KEY.to_vec()))]);
+        let _host = setup.connect("host", false).await;
+        while setup.relay.rooms.lock().unwrap().is_empty() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(setup.relay.learn_once(&mut known).await);
+        assert_eq!(known["host.json"].0, ROOM);
     }
 
     #[tokio::test]
