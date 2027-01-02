@@ -279,11 +279,11 @@ async fn serve(
         .await
         .map_err(|e| format!("cannot bind {}: {e}", chosen.addr))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
-    println!("http://{local}/");
     let relay = match config.relay.bind {
         Some(address) => Some(start_relay(omp.clone(), address).await?),
         None => None,
     };
+    println!("http://{local}/");
     let registration = match register_listener(local) {
         Ok(file) => Some(file),
         Err(err) => {

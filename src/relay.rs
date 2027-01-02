@@ -46,7 +46,7 @@ const MAX_MESSAGE: usize = 32 * 1024 * 1024;
 const MAX_QUEUED: usize = 256 * 1024 * 1024;
 
 const PING_EVERY: Duration = Duration::from_secs(20);
-/// A socket that neither answered nor took any data for this long is gone.
+/// A socket that sent nothing, not even a pong, for this long is gone.
 const IDLE_LIMIT: Duration = Duration::from_secs(60);
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
@@ -192,7 +192,7 @@ struct Link {
 }
 
 impl Link {
-    fn touch(&self) {
+    fn heard(&self) {
         *self.seen.lock().unwrap() = Instant::now();
     }
 }
@@ -265,12 +265,7 @@ async fn run_socket(
                     if sink.send(message).await.is_err() || closing {
                         break;
                     }
-                    if len > 0 {
-                        // Taking data counts as alive: a slow guest answers no
-                        // ping before the snapshot queued ahead of it.
-                        link.queued.fetch_sub(len, Ordering::Relaxed);
-                        link.touch();
-                    }
+                    link.queued.fetch_sub(len, Ordering::Relaxed);
                 }
                 _ = ping.tick() => {
                     if sink.send(Message::Ping(Bytes::new())).await.is_err() {
@@ -282,7 +277,7 @@ async fn run_socket(
     });
     let mut reader = pin!(async {
         while let Some(Ok(message)) = stream.next().await {
-            link.touch();
+            link.heard();
             match message {
                 Message::Binary(frame) => on_frame(frame),
                 Message::Close(_) => break,
@@ -320,9 +315,13 @@ enum KeyState {
 struct Guest {
     outbox: Outbox,
     browser: bool,
-    /// Snapshot chunks since the last `welcome`, held until the final one or
-    /// until any other frame for this guest.
+    /// Snapshot chunks since the last `welcome` and the broadcasts among them,
+    /// held until the final chunk or any other frame for this guest.
     joining: Option<Vec<Bytes>>,
+}
+
+fn is_broadcast(frame: &Bytes) -> bool {
+    frame.starts_with(&[0; PEER_LEN])
 }
 
 impl Guest {
@@ -338,24 +337,21 @@ impl Guest {
             self.outbox.frame(frame);
             return false;
         };
-        if let ("snapshot-chunk", Some(chunks)) = (&*head.t, &mut self.joining) {
-            chunks.push(frame);
-            let held = chunks.iter().map(Bytes::len).sum::<usize>();
-            if !head.last {
-                // No final chunk in sight: stop holding, as the outbox would.
-                if held > MAX_QUEUED {
-                    self.release();
-                }
+        if head.t == "snapshot-chunk" && self.joining.is_some() {
+            self.pass(frame);
+            let Some(held) = self.joining.as_mut().filter(|_| head.last) else {
                 return true;
-            }
-            if held > TAIL_BYTES {
-                let tail = snapshot_tail(key, chunks).and_then(|text| key.seal(peer, text));
+            };
+            let (live, chunks): (Vec<_>, Vec<_>) = held.iter().cloned().partition(is_broadcast);
+            if chunks.iter().map(Bytes::len).sum::<usize>() > TAIL_BYTES {
+                let tail = snapshot_tail(key, &chunks).and_then(|text| key.seal(peer, text));
                 let Some(tail) = tail else {
                     self.release();
                     return false;
                 };
-                chunks.clear();
-                chunks.push(tail);
+                held.clear();
+                held.push(tail);
+                held.extend(live);
             }
             self.release();
             return true;
@@ -371,6 +367,19 @@ impl Guest {
             self.joining = Some(Vec::new());
         }
         true
+    }
+
+    /// Send a frame, or hold it behind the snapshot chunks already held.
+    fn pass(&mut self, frame: Bytes) {
+        let Some(held) = &mut self.joining else {
+            self.outbox.frame(frame);
+            return;
+        };
+        held.push(frame);
+        // No final chunk in sight: stop holding, as the outbox would.
+        if held.iter().map(Bytes::len).sum::<usize>() > MAX_QUEUED {
+            self.release();
+        }
     }
 
     /// Send whatever was held back, in order.
@@ -401,8 +410,8 @@ impl Room {
         let peer = u32::from_be_bytes(*peer);
         let state = &mut *self.state.lock().unwrap();
         if peer == 0 {
-            for guest in state.guests.values() {
-                guest.outbox.frame(frame.clone());
+            for guest in state.guests.values_mut() {
+                guest.pass(frame.clone());
             }
             return;
         }
@@ -463,10 +472,7 @@ impl Relay {
             omp,
             rooms: Mutex::default(),
             opened: Notify::new(),
-            http: reqwest::Client::builder()
-                .timeout(WEB_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: reqwest::Client::builder().timeout(WEB_TIMEOUT).build()?,
             web,
         }))
     }
@@ -737,10 +743,13 @@ mod tests {
 
     impl Setup {
         async fn new(key: [u8; 32]) -> Self {
+            Self::with_web(key, "http://127.0.0.1:1").await
+        }
+
+        async fn with_web(key: [u8; 32], web: &str) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap().to_string();
-            let relay = Relay::with_web(Arc::new(FakeOmp { key }), "http://127.0.0.1:1".into());
-            let relay = relay.unwrap();
+            let relay = Relay::with_web(Arc::new(FakeOmp { key }), web.into()).unwrap();
             tokio::spawn(relay.clone().serve(listener));
             Self { relay, address }
         }
@@ -879,15 +888,86 @@ mod tests {
         let frames = [
             json!({"t": "welcome"}),
             json!({"t": "snapshot-chunk", "entries": [big]}),
+            json!({"t": "entry"}),
             json!({"t": "snapshot-chunk", "packed": "?", "final": true}),
             json!({"t": "state"}),
         ];
         for frame in &frames {
-            send(&mut host, 1, frame).await;
+            let peer = if frame["t"] == "entry" { 0 } else { 1 };
+            send(&mut host, peer, frame).await;
         }
         for frame in &frames {
             assert_eq!(&next_json(&mut guest).await, frame);
         }
+    }
+
+    #[tokio::test]
+    async fn a_broadcast_amid_the_snapshot_follows_its_tail() {
+        let setup = Setup::new(KEY).await;
+        let mut host = setup.host().await;
+        let mut guest = setup.connect("guest", true).await;
+        next_control(&mut host).await;
+        let big = "x".repeat(TAIL_BYTES);
+        let chunk =
+            |id, last| json!({"t": "snapshot-chunk", "entries": [entry(id, &big)], "final": last});
+        send(&mut host, 1, &json!({"t": "welcome"})).await;
+        send(&mut host, 1, &chunk(0, false)).await;
+        send(&mut host, 0, &json!({"t": "entry"})).await;
+        send(&mut host, 1, &chunk(1, true)).await;
+        assert_eq!(next_json(&mut guest).await["t"], "welcome");
+        let tail = next_json(&mut guest).await;
+        assert_eq!(tail["entries"][1]["id"], 1);
+        assert!(tail.to_string().len() < 2 * CLIP_ENTRY);
+        assert_eq!(next_json(&mut guest).await["t"], "entry");
+    }
+
+    #[tokio::test]
+    async fn the_web_client_is_passed_through_and_nothing_else() {
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = format!("http://{}", upstream.local_addr().unwrap());
+        let page = async |headers: HeaderMap| {
+            let encoding = headers[header::ACCEPT_ENCODING].clone();
+            let head = [
+                (header::CONTENT_ENCODING, encoding),
+                (header::CONTENT_TYPE, "text/javascript".parse().unwrap()),
+                (header::SERVER, "upstream".parse().unwrap()),
+            ];
+            (head, "packed")
+        };
+        let moved = async || axum::response::Redirect::temporary("/app.js");
+        let router = Router::new()
+            .route("/app.js", get(page))
+            .route("/", get(moved));
+        tokio::spawn(async move { axum::serve(upstream, router).await });
+
+        let setup = Setup::with_web(KEY, &web).await;
+        let http = reqwest::Client::new();
+        let fetch = async |setup: &Setup, path: &str| {
+            let request = http.get(format!("http://{}{path}", setup.address));
+            request
+                .header(header::ACCEPT_ENCODING, "br")
+                .send()
+                .await
+                .unwrap()
+        };
+        for path in ["/app.js", "/"] {
+            let response = fetch(&setup, path).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "br");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/javascript");
+            assert!(!response.headers().contains_key(header::SERVER));
+            assert_eq!(response.text().await.unwrap(), "packed");
+        }
+        for path in ["/.env", "/a%2Fb", "/s/share", "/missing.js"] {
+            assert_eq!(fetch(&setup, path).await.status(), StatusCode::NOT_FOUND);
+        }
+        let short = format!("ws://{}/r/short?role=guest", setup.address);
+        assert!(connect_async(short).await.is_err());
+
+        let offline = Setup::new(KEY).await;
+        let response = fetch(&offline, "/app.js").await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(!response.text().await.unwrap().contains("127.0.0.1"));
     }
 
     #[tokio::test]
